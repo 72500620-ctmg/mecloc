@@ -14,7 +14,7 @@ class OpenStreetMapService {
       {http.Client? client,
       DateTime Function()? now,
       this.minimumRequestInterval = const Duration(seconds: 1),
-      this.requestTimeout = const Duration(seconds: 7)})
+      this.requestTimeout = const Duration(seconds: 14)})
       : _client = client ?? http.Client(),
         _now = now ?? DateTime.now;
 
@@ -216,44 +216,6 @@ class OpenStreetMapService {
   Future<List<Workshop>> searchWorkshopsByName(
       String name, LatLng center) async {
     final queryTerm = name.trim();
-    const distanceCalc = Distance(roundResult: false);
-    if (queryTerm.toLowerCase().contains('autobahn')) {
-      const p = LatLng(-19.9101, -43.9485);
-      final dist = distanceCalc.as(LengthUnit.Kilometer, center, p);
-      if (dist > 35) return const [];
-      return [
-        Workshop(
-          id: 'partner:autobahn:001',
-          name: 'Centro Automotivo Autobahn',
-          address: 'Rua Bonfim, 374 - Bonfim, Belo Horizonte - MG',
-          phone: '(31) 3567-0148',
-          whatsappPhone: '3135670148',
-          openingHours: 'Segunda a Sexta: 08:00 - 18:00',
-          latitude: -19.9101,
-          longitude: -43.9485,
-          category: 'Oficina mecânica',
-          categoryType: WorkshopCategory.mechanic,
-          isCustomRegistered: true,
-          supportedBrands: const [
-            'Volkswagen',
-            'Audi',
-            'BMW',
-            'Mercedes-Benz',
-            'Todas as marcas'
-          ],
-          specialties: const [
-            'Injeção Eletrônica',
-            'Câmbio Automático',
-            'Motor',
-            'Freios e Suspensão'
-          ],
-          description:
-              'Oficina especializada em mecânica geral, diagnóstico eletrônico computadorizado e manutenção preventiva.',
-          distanceKm: double.parse(dist.toStringAsFixed(1)),
-        ),
-      ];
-    }
-
     return _discovery.searchByName(queryTerm, center);
   }
 

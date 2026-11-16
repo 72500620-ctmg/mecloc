@@ -2,6 +2,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import 'data/demo_workshops.dart';
 import 'firebase_options.dart';
 import 'providers/auth_provider.dart';
 import 'providers/quotes_provider.dart';
@@ -28,7 +29,9 @@ void main() async {
         ChangeNotifierProvider(create: (_) => ThemeProvider()..initialize()),
         ChangeNotifierProvider(create: (_) => VehicleProvider()..initialize()),
         ChangeNotifierProvider(create: (_) => QuotesProvider()..initialize()),
-        ChangeNotifierProvider(create: (_) => WorkshopProvider()..initialize()),
+        ChangeNotifierProvider(
+            create: (_) =>
+                WorkshopProvider(demoWorkshops: demoWorkshops)..initialize()),
       ],
       child: const MecLocApp(),
     ),

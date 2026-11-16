@@ -6,20 +6,27 @@ import 'package:flutter/foundation.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/search_suggestion.dart';
 import '../models/vehicle.dart';
 import '../models/workshop.dart';
 import '../models/workshop_search_result.dart';
+import '../utils/friendly_error.dart';
 import '../utils/search_text.dart';
 import '../services/location_service.dart';
 import '../services/open_street_map_service.dart';
+import '../services/search_suggestion_service.dart';
 import '../services/workshop_discovery_service.dart';
 
 class WorkshopProvider extends ChangeNotifier {
   WorkshopProvider({
     OpenStreetMapService? openStreetMapService,
     LocationService? locationService,
+    SearchSuggestionService? suggestionService,
+    List<Workshop> demoWorkshops = const [],
   })  : _openStreetMapService = openStreetMapService ?? OpenStreetMapService(),
-        _locationService = locationService ?? LocationService();
+        _locationService = locationService ?? LocationService(),
+        _suggestionService = suggestionService,
+        _demoWorkshops = demoWorkshops;
 
   static const _favoritesKey = 'favorite_workshop_ids';
   static const _favoriteDataKey = 'favorite_workshop_data';
@@ -31,37 +38,40 @@ class WorkshopProvider extends ChangeNotifier {
 
   final Map<String, List<WorkshopReview>> _reviewsByWorkshop = {};
 
-  static const autobahnPartner = Workshop(
-    id: 'partner:autobahn:001',
-    name: 'Centro Automotivo Autobahn',
-    address: 'Rua Bonfim, 374 - Bonfim, Belo Horizonte - MG',
-    phone: '(31) 3567-0148',
-    whatsappPhone: '3135670148',
-    openingHours: 'Segunda a Sexta: 08:00 - 18:00',
-    latitude: -19.9101,
-    longitude: -43.9485,
-    category: 'Oficina mecânica',
-    categoryType: WorkshopCategory.mechanic,
-    isCustomRegistered: true,
-    supportedBrands: [
-      'Volkswagen',
-      'Audi',
-      'BMW',
-      'Mercedes-Benz',
-      'Todas as marcas'
-    ],
-    specialties: [
-      'Injeção Eletrônica',
-      'Câmbio Automático',
-      'Motor',
-      'Freios e Suspensão'
-    ],
-    description:
-        'Oficina especializada em mecânica geral, diagnóstico eletrônico computadorizado e manutenção preventiva.',
-  );
-
   final OpenStreetMapService _openStreetMapService;
   final LocationService _locationService;
+  SearchSuggestionService? _suggestionService;
+  final List<Workshop> _demoWorkshops;
+
+  /// Cadastros do app somados às oficinas de demonstração injetadas.
+  List<Workshop> get _knownCustom => [
+        for (final demo in _demoWorkshops)
+          if (!_customWorkshops.any((w) => w.id == demo.id)) demo,
+        ..._customWorkshops,
+      ];
+
+  // Busca por nome: os resultados remotos já foram casados pelo servidor com
+  // tolerância a acentos e erros, e não passam de novo pelo filtro literal.
+  Set<String>? _nameResultIds;
+  String? _areaLabel;
+
+  // Sugestões exibidas durante a digitação.
+  List<SearchSuggestion> _suggestions = const [];
+  int _suggestionGeneration = 0;
+  bool _suggestionsLoading = false;
+
+  // Cache da lista filtrada: recalculada apenas quando o estado muda.
+  int _revision = 0;
+  int _filteredRevision = -1;
+  Vehicle? _filteredVehicle;
+  List<Workshop> _filtered = const [];
+
+  @override
+  void notifyListeners() {
+    _revision++;
+    if (_disposed) return;
+    super.notifyListeners();
+  }
 
   List<Workshop> _workshops = [];
   List<Workshop> _customWorkshops = [];
@@ -112,6 +122,30 @@ class WorkshopProvider extends ChangeNotifier {
   List<String> get recentSearches => List.unmodifiable(_recentSearches);
 
   String get searchQuery => _searchQuery;
+
+  /// Verdadeiro quando a lista mostra o resultado de uma busca por nome.
+  bool get isNameSearch => _nameResultIds != null;
+
+  /// Local escolhido pela pessoa (cidade, bairro ou CEP), quando houver.
+  String? get areaLabel => _areaLabel;
+  List<SearchSuggestion> get suggestions => _suggestions;
+  bool get suggestionsLoading => _suggestionsLoading;
+
+  /// A distância exibida parte do usuário quando ele está na região buscada;
+  /// caso contrário, do centro da área (ex.: busca em outra cidade).
+  LatLng? get distanceReference {
+    final center = _searchCenter, device = _deviceLocation;
+    if (device == null) return center;
+    if (center == null) return device;
+    return const Distance(roundResult: false)
+                .as(LengthUnit.Kilometer, device, center) <=
+            50
+        ? device
+        : center;
+  }
+
+  bool get distanceFromDevice =>
+      _deviceLocation != null && distanceReference == _deviceLocation;
   WorkshopCategory? get selectedCategory => _selectedCategory;
   Workshop? get selectedWorkshop => _selectedWorkshop;
   bool get onlyCompatibleWithVehicle => _onlyCompatibleWithVehicle;
@@ -120,9 +154,8 @@ class WorkshopProvider extends ChangeNotifier {
     final list = <Workshop>[];
     for (final id in _favoriteIds) {
       final w = _savedWorkshops[id] ??
-          _customWorkshops.where((cw) => cw.id == id).firstOrNull ??
-          _workshops.where((osm) => osm.id == id).firstOrNull ??
-          (autobahnPartner.id == id ? autobahnPartner : null);
+          _knownCustom.where((cw) => cw.id == id).firstOrNull ??
+          _workshops.where((osm) => osm.id == id).firstOrNull;
       if (w != null) {
         list.add(w);
       }
@@ -180,8 +213,7 @@ class WorkshopProvider extends ChangeNotifier {
     // Garante que oficinas favoritas customizadas ou parceiras estejam disponíveis
     for (final id in _favoriteIds) {
       if (!_savedWorkshops.containsKey(id)) {
-        final match = _customWorkshops.where((w) => w.id == id).firstOrNull ??
-            (autobahnPartner.id == id ? autobahnPartner : null);
+        final match = _knownCustom.where((w) => w.id == id).firstOrNull;
         if (match != null) {
           _savedWorkshops[id] = match;
         }
@@ -258,11 +290,14 @@ class WorkshopProvider extends ChangeNotifier {
     _automaticRetryAt = null;
     _hasSearched = true;
     _selectedWorkshop = null;
+    _nameResultIds = null;
     if (term.isNotEmpty) {
       _searchQuery = term;
+      _areaLabel = null;
       unawaited(addRecentSearch(term));
     } else if (customCenter == null) {
       _searchQuery = '';
+      _areaLabel = null;
     }
     notifyListeners();
     bool stale() => _disposed || generation != _searchGeneration;
@@ -297,6 +332,7 @@ class WorkshopProvider extends ChangeNotifier {
         final center = await _openStreetMapService.geocodeCity(city.trim());
         if (stale()) return;
         _searchQuery = ''; // A cidade define a área, não um filtro de endereço.
+        _areaLabel = city.trim();
         _setSearchArea(center);
         final results = await nearby(center);
         if (!stale()) _acceptResults(results);
@@ -327,7 +363,8 @@ class WorkshopProvider extends ChangeNotifier {
               ? null
               : LatLng(localPoint.latitude!, localPoint.longitude!));
       if (category != null) {
-        _selectedCategory = category;
+        // O próprio termo filtra por categoria (ver getFilteredWorkshops);
+        // nada fica "grudado" para as buscas seguintes.
         final center = reference ?? await _locationService.getCurrentLocation();
         if (stale()) return;
         _setSearchArea(center);
@@ -340,7 +377,7 @@ class WorkshopProvider extends ChangeNotifier {
       final knownMatches = {
         for (final w in [
           ...localMatches,
-          ..._customWorkshops.where((w) =>
+          ..._knownCustom.where((w) =>
               !w.isExcludedFromDiscovery &&
               w.latitude != null &&
               w.longitude != null &&
@@ -393,6 +430,7 @@ class WorkshopProvider extends ChangeNotifier {
       }
       if (stale()) return;
       _searchQuery = '';
+      _areaLabel = term;
       _setSearchArea(center);
       final results = await nearby(center);
       if (!stale()) _acceptResults(results);
@@ -402,7 +440,7 @@ class WorkshopProvider extends ChangeNotifier {
       // Uma busca mais recente assumiu o controle da tela.
     } catch (error) {
       if (!stale()) {
-        _errorMessage = error.toString().replaceFirst('Exception: ', '');
+        _errorMessage = friendlyErrorMessage(error);
       }
     } finally {
       if (!stale()) {
@@ -429,6 +467,7 @@ class WorkshopProvider extends ChangeNotifier {
               500);
     }
     _setSearchArea(reference, radius: radius.ceil());
+    _nameResultIds = {for (final w in remote) w.id};
     _acceptResults(remote.isNotEmpty ? remote : known);
     _selectedWorkshop = getFilteredWorkshops(null).firstOrNull;
   }
@@ -444,6 +483,7 @@ class WorkshopProvider extends ChangeNotifier {
   }
 
   void _acceptResults(List<Workshop> results) {
+    _revision++;
     _searchNotice = results is WorkshopSearchResult ? results.notice : null;
     _resultsStale = results is WorkshopSearchResult && results.isStale;
     _workshops = {
@@ -486,7 +526,7 @@ class WorkshopProvider extends ChangeNotifier {
   }
 
   void _sortByDistance(List<Workshop> list) {
-    final center = _searchCenter;
+    final center = distanceReference;
     if (center == null) return;
     for (var i = 0; i < list.length; i++) {
       final w = list[i];
@@ -502,8 +542,143 @@ class WorkshopProvider extends ChangeNotifier {
         .compareTo(b.distanceKm ?? double.infinity));
   }
 
+  /// Filtra a lista já carregada por texto (nome, endereço, serviço).
   void setSearchQuery(String query) {
     _searchQuery = query;
+    _nameResultIds = null;
+    notifyListeners();
+  }
+
+  /// Volta ao estado inicial: sem filtros, na região do usuário (ou na última
+  /// área do mapa) e com o raio padrão.
+  Future<void> resetSearch() async {
+    _searchQuery = '';
+    _selectedCategory = null;
+    _nameResultIds = null;
+    _areaLabel = null;
+    _onlyCompatibleWithVehicle = false;
+    final target = _deviceLocation ?? _searchCenter;
+    if (target == null) {
+      notifyListeners();
+      return;
+    }
+    await searchWorkshops(customCenter: target);
+  }
+
+  /// Busca oficinas ao redor de um local escolhido explicitamente.
+  Future<void> searchAt(LatLng point, {String? label}) async {
+    _searchQuery = '';
+    _areaLabel = label;
+    await searchWorkshops(customCenter: point);
+  }
+
+  /// Exibe uma oficina escolhida nas sugestões, mesmo fora da área atual.
+  void focusWorkshop(Workshop workshop) {
+    if (workshop.latitude == null || workshop.longitude == null) return;
+    _searchGeneration++;
+    _openStreetMapService.cancelDiscoverySearches();
+    _isLoading = false;
+    _pendingSearch = null;
+    _errorMessage = null;
+    _hasSearched = true;
+    _areaLabel = null;
+    _searchQuery = workshop.name;
+    _setSearchArea(LatLng(workshop.latitude!, workshop.longitude!));
+    _nameResultIds = {workshop.id};
+    _acceptResults(WorkshopSearchResult([workshop], isComplete: false));
+    _searchNotice = null;
+    _selectedWorkshop = getFilteredWorkshops(null)
+            .where((w) => w.id == workshop.id)
+            .firstOrNull ??
+        workshop;
+    unawaited(addRecentSearch(workshop.name));
+    notifyListeners();
+  }
+
+  /// Atualiza as sugestões para o texto digitado. As locais (recentes,
+  /// categorias e oficinas conhecidas) aparecem na hora; as remotas chegam
+  /// depois e são descartadas se a pessoa já digitou outra coisa.
+  Future<void> updateSuggestions(String text) async {
+    final generation = ++_suggestionGeneration;
+    final term = text.trim();
+    final q = normalizeSearchText(term);
+    final local = <SearchSuggestion>[];
+    if (q.isEmpty) {
+      local.addAll(_recentSearches.take(6).map(SearchSuggestion.recent));
+    } else {
+      if (SearchSuggestionService.isCep(term)) {
+        local.add(SearchSuggestion.place(
+            title: term, subtitle: 'CEP · buscar oficinas neste endereço'));
+      }
+      final byQuery = Workshop.categoryForSearch(term);
+      for (final category in WorkshopCategory.values) {
+        if (category == byQuery ||
+            (q.length >= 3 &&
+                normalizeSearchText(category.label).contains(q))) {
+          local.add(SearchSuggestion.category(category,
+              title: '${category.label} perto de você'));
+        }
+      }
+      if (q.length >= 2) {
+        final seen = <String>{};
+        for (final w in [
+          ..._knownCustom,
+          ..._savedWorkshops.values,
+          ..._workshops
+        ]) {
+          if (seen.length >= 4) break;
+          if (w.isExcludedFromDiscovery ||
+              w.latitude == null ||
+              w.longitude == null ||
+              !normalizeSearchText(w.name).contains(q) ||
+              !seen.add(w.id)) {
+            continue;
+          }
+          local.add(SearchSuggestion.workshop(w,
+              title: w.name,
+              subtitle: [w.categoryType.label, w.address]
+                  .where((part) => part.isNotEmpty)
+                  .join(' · ')));
+        }
+      }
+      local.addAll(_recentSearches
+          .where((recent) =>
+              normalizeSearchText(recent).contains(q) &&
+              normalizeSearchText(recent) != q)
+          .take(2)
+          .map(SearchSuggestion.recent));
+    }
+    _suggestions = local;
+    final remote = q.length >= 3 && !SearchSuggestionService.isCep(term);
+    _suggestionsLoading = remote;
+    notifyListeners();
+    if (!remote) return;
+    final service = _suggestionService ??= SearchSuggestionService();
+    final near = _deviceLocation ?? _searchCenter;
+    final results = await Future.wait([
+      service.places(term, near: near),
+      service.workshops(term, near: near),
+    ]);
+    if (_disposed || generation != _suggestionGeneration) return;
+    final knownIds = {
+      for (final s in local)
+        if (s.workshop != null) s.workshop!.id
+    };
+    _suggestions = [
+      ...local.where((s) => s.kind != SuggestionKind.recent),
+      ...results[0],
+      ...results[1].where((s) => !knownIds.contains(s.workshop!.id)),
+      ...local.where((s) => s.kind == SuggestionKind.recent),
+    ];
+    _suggestionsLoading = false;
+    notifyListeners();
+  }
+
+  void clearSuggestions() {
+    _suggestionGeneration++;
+    if (_suggestions.isEmpty && !_suggestionsLoading) return;
+    _suggestions = const [];
+    _suggestionsLoading = false;
     notifyListeners();
   }
 
@@ -557,10 +732,9 @@ class WorkshopProvider extends ChangeNotifier {
     } else {
       final found = workshop ??
           _savedWorkshops[workshopId] ??
-          _customWorkshops.where((w) => w.id == workshopId).firstOrNull ??
+          _knownCustom.where((w) => w.id == workshopId).firstOrNull ??
           _workshops.where((w) => w.id == workshopId).firstOrNull ??
-          (_selectedWorkshop?.id == workshopId ? _selectedWorkshop : null) ??
-          (autobahnPartner.id == workshopId ? autobahnPartner : null);
+          (_selectedWorkshop?.id == workshopId ? _selectedWorkshop : null);
 
       if (found == null) return;
       _favoriteIds.add(workshopId);
@@ -699,14 +873,24 @@ class WorkshopProvider extends ChangeNotifier {
     }
   }
 
+  /// Lista exibida no mapa e no painel. O resultado fica em cache até a
+  /// próxima mudança de estado; quem chama recebe uma cópia e pode reordená-la.
   List<Workshop> getFilteredWorkshops(Vehicle? activeVehicle) {
-    final custom = _customWorkshops
+    if (_filteredRevision != _revision ||
+        !identical(_filteredVehicle, activeVehicle)) {
+      _filtered = _computeFiltered(activeVehicle);
+      _filteredRevision = _revision;
+      _filteredVehicle = activeVehicle;
+    }
+    return List.of(_filtered);
+  }
+
+  List<Workshop> _computeFiltered(Vehicle? activeVehicle) {
+    final custom = _knownCustom
         .where((w) => !w.isExcludedFromDiscovery && _withinCurrentArea(w))
         .toList();
+    final nameIds = _nameResultIds;
     final all = <Workshop>[
-      if (normalizeSearchText(_searchQuery).contains('autobahn') &&
-          !custom.any((w) => normalizeSearchText(w.name).contains('autobahn')))
-        autobahnPartner,
       ...custom,
       ..._workshops.where((osm) => !custom.any((w) {
             if (w.id == osm.id) return true;
@@ -745,7 +929,8 @@ class WorkshopProvider extends ChangeNotifier {
       }
       if (categoryQuery != null) {
         if (!w.matchesCategory(categoryQuery)) return false;
-      } else if (!_matchesText(w, _searchQuery)) {
+      } else if (!(nameIds?.contains(w.id) ?? false) &&
+          !_matchesText(w, _searchQuery)) {
         return false;
       }
       if (_onlyCompatibleWithVehicle &&
@@ -801,6 +986,7 @@ class WorkshopProvider extends ChangeNotifier {
     _disposed = true;
     _searchGeneration++;
     _openStreetMapService.dispose();
+    _suggestionService?.dispose();
     super.dispose();
   }
 }

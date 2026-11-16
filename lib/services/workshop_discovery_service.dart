@@ -44,8 +44,12 @@ class WorkshopDiscoveryService {
   int _epoch = 0;
   DateTime? _nextAutomaticAt;
   DateTime? get nextAutomaticAt => _nextAutomaticAt;
-  static Future<void> _networkTail = Future.value();
-  static DateTime? _lastRequestStart;
+  // O limite de taxa é de cada servidor: uma fila por host evita que um
+  // serviço lento atrase os demais.
+  static final _hostTails = <String, Future<void>>{};
+  static final _hostLastStart = <String, DateTime>{};
+  // O Photon não impõe intervalo mínimo; suas consultas podem ser paralelas.
+  static const _unqueuedHosts = {'photon.komoot.io'};
   final _failures = <String, int>{};
 
   void cancelPending() {
@@ -59,68 +63,72 @@ class WorkshopDiscoveryService {
     if (_disposed || epoch != _epoch) throw const DiscoveryCancelled();
   }
 
+  /// Prazo total da busca por nome; fontes lentas são abandonadas.
+  static const nameSearchDeadline = Duration(seconds: 8);
+
+  /// Atraso antes de pedir uma prévia ao Photon enquanto o Overpass não responde.
+  static const previewDelay = Duration(milliseconds: 2500);
+
   Future<List<Workshop>> searchByName(String name, LatLng center) async {
     final epoch = _epoch;
     if (name.isEmpty) return const [];
+    final started = DateTime.now();
     final byId = <String, Workshop>{};
-    var completeNameQuery = false;
-    // Aspas e operadores do nome não podem alterar a consulta Overpass.
-    final nameFilter = '["name"~${jsonEncode(RegExp.escape(name))},i]';
-    final query = _buildQuery(
-        'around:35000,${center.latitude},${center.longitude}',
-        nameFilter: nameFilter);
-    for (final endpoint in endpoints) {
-      if (!_endpointReady(endpoint)) continue;
-      try {
-        final response = await _overpassRequest(endpoint, query, epoch);
-        final result = _parseOverpass(response, center, 35000);
-        for (final w in result) {
-          byId[w.id] = w;
-        }
-        if (result.isComplete) {
-          completeNameQuery = true;
-          break;
-        }
-      } catch (_) {
-        _ensureCurrent(epoch);
-        if (_endpointReady(endpoint)) _markUnavailable(endpoint);
-        if (_disposed) rethrow;
-      }
-    }
     // Uma fonte que respondeu sem correspondências é um resultado vazio
     // legítimo (nome inexistente), não uma falha de consulta.
-    var fallbackAnswered = false;
-    void answered() => fallbackAnswered = true;
+    var answeredByFallback = false;
+    void answered() => answeredByFallback = true;
     void add(Iterable<Workshop> items) {
       for (final w in items) {
         byId.putIfAbsent(w.id, () => w);
       }
     }
 
-    // 1) Arredores (35 km). O Overpass com filtro de nome frequentemente
-    // estoura o tempo e não tolera acentos ausentes; Photon e Nominatim
-    // restritos à região garantem os resultados mais próximos. A busca
-    // global abaixo ordena por relevância e não pode substituir esta etapa.
-    if (!completeNameQuery || byId.isEmpty) {
-      add(await _searchPhoton(center, 35000,
-          terms: [name], epoch: epoch, onAnswered: answered));
-    }
-    if (!completeNameQuery && byId.isEmpty) {
-      add(await _searchNominatimMatches(center, 35000,
-          name: name, epoch: epoch, onAnswered: answered));
-    }
-    // 2) Restante do Brasil, sem depender da região já exibida no mapa.
-    // lat/lon apenas priorizam a proximidade; os resultados acima permanecem.
-    add(await _searchPhoton(center, 0,
-        terms: [name], epoch: epoch, onAnswered: answered, global: true));
-    if (byId.isEmpty) {
-      add(await _searchNominatimMatches(center, 0,
-          name: name, epoch: epoch, onAnswered: answered, global: true));
+    // O Overpass com filtro de nome é lento e não tolera acentos ausentes:
+    // roda em paralelo, apenas como enriquecimento, limitado pelo prazo total.
+    final overpass = _overpassByName(name, center, epoch);
+    try {
+      // Photon regional (35 km) garante os resultados próximos; o global ordena
+      // por relevância e cobre o restante do Brasil. Ambos em paralelo.
+      final lists = await Future.wait([
+        _searchPhoton(center, 35000,
+            terms: [name], epoch: epoch, onAnswered: answered),
+        _searchPhoton(center, 0,
+            terms: [name], epoch: epoch, onAnswered: answered, global: true),
+      ]);
+      lists.forEach(add);
+      // Nominatim só entra quando o Photon não respondeu.
+      if (!answeredByFallback) {
+        add(await _searchNominatimMatches(center, 35000,
+            name: name, epoch: epoch, onAnswered: answered));
+        if (byId.isEmpty) {
+          add(await _searchNominatimMatches(center, 0,
+              name: name, epoch: epoch, onAnswered: answered, global: true));
+        }
+      }
+    } catch (_) {
+      overpass.ignore();
+      rethrow;
     }
     _ensureCurrent(epoch);
+    final remaining = nameSearchDeadline - DateTime.now().difference(started);
+    WorkshopSearchResult? exact;
+    if (remaining > Duration.zero) {
+      exact = await overpass.timeout(remaining, onTimeout: () => null);
+    } else {
+      overpass.ignore();
+    }
+    _ensureCurrent(epoch);
+    if (exact != null) {
+      for (final w in exact) {
+        byId[w.id] = w;
+      }
+    }
     if (byId.isEmpty) {
-      if (completeNameQuery) return WorkshopSearchResult(const []);
-      if (fallbackAnswered) {
+      if (exact != null && exact.isComplete) {
+        return WorkshopSearchResult(const []);
+      }
+      if (answeredByFallback || exact != null) {
         return WorkshopSearchResult(const [], isComplete: false);
       }
       throw Exception(
@@ -129,6 +137,31 @@ class WorkshopDiscoveryService {
     // Fora do raio do Overpass a lista vem de buscas por relevância e nunca
     // é considerada completa.
     return _sorted(byId.values, center, isComplete: false);
+  }
+
+  /// Consulta literal por nome em um único servidor Overpass. Devolve `null`
+  /// quando nenhum servidor respondeu; cancelamentos são propagados.
+  Future<WorkshopSearchResult?> _overpassByName(
+      String name, LatLng center, int epoch) async {
+    // Aspas e operadores do nome não podem alterar a consulta Overpass.
+    final nameFilter = '["name"~${jsonEncode(RegExp.escape(name))},i]';
+    final query = _buildQuery(
+        'around:35000,${center.latitude},${center.longitude}',
+        nameFilter: nameFilter);
+    for (final endpoint in endpoints) {
+      if (!_endpointReady(endpoint)) continue;
+      try {
+        final response = await _overpassRequest(endpoint, query, epoch,
+            timeout: nameSearchDeadline);
+        return _parseOverpass(response, center, 35000);
+      } on DiscoveryCancelled {
+        rethrow;
+      } catch (_) {
+        if (_disposed || epoch != _epoch) throw const DiscoveryCancelled();
+        if (_endpointReady(endpoint)) _markUnavailable(endpoint);
+      }
+    }
+    return null;
   }
 
   Future<List<Workshop>> searchNearby(LatLng center,
@@ -230,31 +263,48 @@ class WorkshopDiscoveryService {
         : '${box.south},${box.west},${box.north},${box.east}';
     final query = _buildQuery(area);
     final partial = <String, Workshop>{};
-    for (final endpoint in endpoints) {
-      _ensureCurrent(epoch);
-      if (!_endpointReady(endpoint)) continue;
-      try {
-        final response = await _overpassRequest(endpoint, query, epoch);
-        final result = _parseOverpass(response, center, radius, box: box);
-        if (result.isComplete) return result;
-        for (final w in result) {
-          partial[w.id] = w;
-        }
-        if (partial.isNotEmpty) {
-          onProgress(_sorted(partial.values, center, isComplete: false));
-        }
-      } catch (_) {
-        _ensureCurrent(epoch);
-        if (_endpointReady(endpoint)) _markUnavailable(endpoint);
-      }
-    }
+    var overpassSettled = false;
     void update(List<Workshop> items) {
+      if (overpassSettled && items.isEmpty) return;
       for (final w in items) {
-        partial[w.id] = w;
+        partial.putIfAbsent(w.id, () => w);
       }
       if (partial.isNotEmpty) {
         onProgress(_sorted(partial.values, center, isComplete: false));
       }
+    }
+
+    // Enquanto o Overpass (lento, porém completo) não responde, o Photon
+    // adianta uma prévia parcial para a pessoa não encarar a tela vazia.
+    Future<List<Workshop>>? preview;
+    final previewTimer = Timer(previewDelay, () {
+      if (overpassSettled || _disposed || epoch != _epoch) return;
+      preview = _searchPhoton(center, radius,
+              box: box, epoch: epoch, onProgress: update)
+          .catchError((Object _) => <Workshop>[]);
+    });
+    try {
+      for (final endpoint in endpoints) {
+        _ensureCurrent(epoch);
+        if (!_endpointReady(endpoint)) continue;
+        try {
+          final response = await _overpassRequest(endpoint, query, epoch);
+          final result = _parseOverpass(response, center, radius, box: box);
+          if (result.isComplete) return result;
+          for (final w in result) {
+            partial[w.id] = w;
+          }
+          if (partial.isNotEmpty) {
+            onProgress(_sorted(partial.values, center, isComplete: false));
+          }
+        } catch (_) {
+          _ensureCurrent(epoch);
+          if (_endpointReady(endpoint)) _markUnavailable(endpoint);
+        }
+      }
+    } finally {
+      overpassSettled = true;
+      previewTimer.cancel();
     }
 
     // Navegação automática nunca usa o Nominatim para percorrer áreas.
@@ -262,7 +312,10 @@ class WorkshopDiscoveryService {
       update(await _searchNominatimMatches(center, radius,
           box: box, epoch: epoch, onProgress: update));
     }
-    if (automatic || partial.isEmpty) {
+    if (preview != null) {
+      update(await preview!);
+      _ensureCurrent(epoch);
+    } else if (automatic || partial.isEmpty) {
       update(await _searchPhoton(center, radius,
           box: box, epoch: epoch, onProgress: update));
     }
@@ -293,7 +346,7 @@ class WorkshopDiscoveryService {
             'nwr($area)$selector["shop"!~"^(car|motorcycle|motorcycle_repair|truck|truck_repair)\$"]$nameFilter;')
         .join('\n');
     // Sem corte de objetos: resposta completa cobre a área solicitada no OSM.
-    return '[out:json][timeout:5];\n(\n$statements\n);\nout center tags;';
+    return '[out:json][timeout:12];\n(\n$statements\n);\nout center tags;';
   }
 
   WorkshopSearchResult _parseOverpass(
@@ -322,7 +375,7 @@ class WorkshopDiscoveryService {
         isComplete: (decoded['remark']?.toString().trim() ?? '').isEmpty);
   }
 
-  static const _photonTags = [
+  static const photonTags = [
     'shop:car_repair',
     'craft:car_repair',
     'shop:tyres',
@@ -381,12 +434,21 @@ class WorkshopDiscoveryService {
     }
   }
 
+  /// Uma resposta válida encerra o recuo exponencial do servidor.
+  void _markAvailable(String endpoint) {
+    _failures.remove(endpoint);
+    _unavailableUntil.remove(endpoint);
+  }
+
   Future<http.Response> _overpassRequest(
-      String endpoint, String query, int epoch) async {
-    final response =
-        await _request('POST', Uri.parse(endpoint), data: query, epoch: epoch);
+      String endpoint, String query, int epoch,
+      {Duration? timeout}) async {
+    final response = await _request('POST', Uri.parse(endpoint),
+        data: query, epoch: epoch, timeout: timeout);
     if (response.statusCode != 200) {
       _markUnavailable(endpoint, response: response);
+    } else {
+      _markAvailable(endpoint);
     }
     return response;
   }
@@ -440,6 +502,7 @@ class WorkshopDiscoveryService {
         }
         final decoded = jsonDecode(response.body);
         if (decoded is! List) break;
+        _markAvailable(endpoint);
         onAnswered?.call();
         for (final item in decoded.whereType<Map<String, dynamic>>()) {
           try {
@@ -519,7 +582,7 @@ class WorkshopDiscoveryService {
           'lat': '${center.latitude}',
           'lon': '${center.longitude}',
           'limit': '50',
-          'osm_tag': _photonTags,
+          'osm_tag': photonTags,
           // Sem bbox na busca global: lat/lon apenas priorizam a proximidade.
           if (!global)
             'bbox':
@@ -532,12 +595,13 @@ class WorkshopDiscoveryService {
           break;
         }
         final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+        _markAvailable(endpoint);
         onAnswered?.call();
         final workshops = <Workshop>[];
         for (final feature in (decoded['features'] as List<dynamic>? ?? [])
             .whereType<Map<String, dynamic>>()) {
           try {
-            final w = _fromPhoton(feature, brazilOnly: global);
+            final w = workshopFromPhoton(feature, brazilOnly: global);
             if (w != null &&
                 (global ? _validPoint(w) : _inside(w, center, radius, box))) {
               workshops.add(w);
@@ -559,7 +623,8 @@ class WorkshopDiscoveryService {
         .toList();
   }
 
-  Workshop? _fromPhoton(Map<String, dynamic> feature,
+  /// Converte um resultado do Photon; `null` quando não é automotivo.
+  static Workshop? workshopFromPhoton(Map<String, dynamic> feature,
       {bool brazilOnly = false}) {
     final props = feature['properties'] as Map<String, dynamic>? ?? {};
     // O Photon não filtra por país; sem bbox, descarta resultados de fora.
@@ -648,42 +713,53 @@ class WorkshopDiscoveryService {
 
   Future<http.Response> _request(String method, Uri uri,
       {String? data, Duration? timeout, required int epoch}) async {
-    final previous = _networkTail;
+    final host = uri.host;
+    if (_unqueuedHosts.contains(host)) {
+      _ensureCurrent(epoch);
+      return _send(method, uri, data: data, timeout: timeout, epoch: epoch);
+    }
+    final previous = _hostTails[host] ?? Future<void>.value();
     final released = Completer<void>();
-    _networkTail = released.future;
+    _hostTails[host] = released.future;
     await previous;
     try {
       _ensureCurrent(epoch);
-      final last = _lastRequestStart;
+      final last = _hostLastStart[host];
       if (last != null) {
         final remaining =
             minimumRequestInterval - DateTime.now().difference(last);
         if (remaining > Duration.zero) await Future<void>.delayed(remaining);
       }
       _ensureCurrent(epoch);
-      _lastRequestStart = DateTime.now();
-      final abort = Completer<void>();
-      _activeRequests.add(abort);
-      final request =
-          http.AbortableRequest(method, uri, abortTrigger: abort.future)
-            ..headers.addAll(headers);
-      if (data != null) request.bodyFields = {'data': data};
-      try {
-        final response = await Future.any<http.Response>([
-          client.send(request).then(http.Response.fromStream),
-          abort.future
-              .then<http.Response>((_) => throw const DiscoveryCancelled()),
-        ]).timeout(timeout ?? requestTimeout, onTimeout: () {
-          if (!abort.isCompleted) abort.complete();
-          throw TimeoutException('Tempo de consulta excedido');
-        });
-        _ensureCurrent(epoch);
-        return response;
-      } finally {
-        _activeRequests.remove(abort);
-      }
+      _hostLastStart[host] = DateTime.now();
+      return await _send(method, uri,
+          data: data, timeout: timeout, epoch: epoch);
     } finally {
       released.complete();
+    }
+  }
+
+  Future<http.Response> _send(String method, Uri uri,
+      {String? data, Duration? timeout, required int epoch}) async {
+    final abort = Completer<void>();
+    _activeRequests.add(abort);
+    final request =
+        http.AbortableRequest(method, uri, abortTrigger: abort.future)
+          ..headers.addAll(headers);
+    if (data != null) request.bodyFields = {'data': data};
+    try {
+      final response = await Future.any<http.Response>([
+        client.send(request).then(http.Response.fromStream),
+        abort.future
+            .then<http.Response>((_) => throw const DiscoveryCancelled()),
+      ]).timeout(timeout ?? requestTimeout, onTimeout: () {
+        if (!abort.isCompleted) abort.complete();
+        throw TimeoutException('Tempo de consulta excedido');
+      });
+      _ensureCurrent(epoch);
+      return response;
+    } finally {
+      _activeRequests.remove(abort);
     }
   }
 
