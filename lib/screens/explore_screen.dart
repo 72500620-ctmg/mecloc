@@ -7,6 +7,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../models/search_suggestion.dart';
 import '../models/workshop.dart';
 import '../models/vehicle.dart';
 import '../widgets/mecloc_brand.dart';
@@ -20,6 +21,7 @@ import '../widgets/workshop_detail_sheet.dart';
 import '../widgets/workshop_list_tile.dart';
 import '../widgets/workshop_pin_marker.dart';
 import '../services/map_search_policy.dart';
+import '../utils/marker_cluster.dart';
 import '../widgets/search_status.dart';
 import 'auth/login_screen.dart';
 import 'main_shell.dart';
@@ -43,11 +45,15 @@ class _ExploreScreenState extends State<ExploreScreen>
 
   // Constantes de layout do Design System
   static const double _kMapFloatingPadding = 16.0;
-  static const String _stadiaApiKey = String.fromEnvironment(
-    'STADIA_MAPS_API_KEY',
-    defaultValue: 'ab593839-51bf-4a1a-9195-a991991eab52',
-  );
-  double _sheetExtent = 0.55;
+  // Sem chave (--dart-define=STADIA_MAPS_API_KEY=...), o mapa usa os tiles
+  // padrão do OpenStreetMap. Nenhuma chave fica versionada no código.
+  static const String _stadiaApiKey =
+      String.fromEnvironment('STADIA_MAPS_API_KEY');
+  // Em um notifier próprio: arrastar o painel não reconstrói a tela inteira.
+  final _sheetExtent = ValueNotifier<double>(0.55);
+  final _searchFocus = FocusNode();
+  Timer? _suggestionDebounce;
+  double _clusterZoom = 13;
   int _sortOrder = 0;
   double _mapRotation = 0.0;
 
@@ -63,6 +69,79 @@ class _ExploreScreenState extends State<ExploreScreen>
   bool _followDeviceLocation = true;
   LatLng? _lastFollowedCenter;
   bool _cameraUpdateScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchFocus.addListener(_onSearchFocusChanged);
+  }
+
+  void _onSearchFocusChanged() {
+    if (!mounted) return;
+    if (_searchFocus.hasFocus) {
+      _workshopProvider?.updateSuggestions(_cityController.text);
+    }
+    setState(() {});
+  }
+
+  /// Digitar não altera a lista nem o mapa: apenas atualiza as sugestões.
+  void _onSearchTextChanged(String value) {
+    setState(() {});
+    _suggestionDebounce?.cancel();
+    _suggestionDebounce = Timer(const Duration(milliseconds: 350), () {
+      if (mounted && _searchFocus.hasFocus) {
+        _workshopProvider?.updateSuggestions(value);
+      }
+    });
+  }
+
+  void _closeSuggestions() {
+    _suggestionDebounce?.cancel();
+    _searchFocus.unfocus();
+    _workshopProvider?.clearSuggestions();
+  }
+
+  Future<void> _onSuggestionSelected(SearchSuggestion suggestion) async {
+    final provider = context.read<WorkshopProvider>();
+    final version = ++_mapSearchVersion;
+    _autoSearchDebounce?.cancel();
+    switch (suggestion.kind) {
+      case SuggestionKind.recent:
+        _cityController.text = suggestion.title;
+        _closeSuggestions();
+        await _performSearch();
+      case SuggestionKind.category:
+        _cityController.clear();
+        _closeSuggestions();
+        provider.setSearchQuery('');
+        if (provider.selectedCategory != suggestion.category) {
+          provider.setSelectedCategory(suggestion.category);
+        }
+      case SuggestionKind.workshop:
+        final workshop = suggestion.workshop!;
+        _cityController.text = workshop.name;
+        _closeSuggestions();
+        _followDeviceLocation = false;
+        provider.focusWorkshop(workshop);
+        _onTapWorkshopPin(provider.selectedWorkshop ?? workshop);
+      case SuggestionKind.place:
+        _cityController.text = suggestion.title;
+        _closeSuggestions();
+        _followDeviceLocation = false;
+        final point = suggestion.point;
+        if (point != null) {
+          _mapController.move(point, 14);
+          await provider.searchAt(point, label: suggestion.title);
+        } else {
+          await provider.searchWorkshops(city: suggestion.title);
+          if (mounted &&
+              version == _mapSearchVersion &&
+              provider.searchCenter != null) {
+            _mapController.move(provider.searchCenter!, 14);
+          }
+        }
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -110,6 +189,9 @@ class _ExploreScreenState extends State<ExploreScreen>
     _mapAnimationController?.dispose();
     _workshopProvider?.removeListener(_onLocationChanged);
     _autoSearchDebounce?.cancel();
+    _suggestionDebounce?.cancel();
+    _searchFocus.dispose();
+    _sheetExtent.dispose();
     _cityController.dispose();
     _mapController.dispose();
     super.dispose();
@@ -194,10 +276,10 @@ class _ExploreScreenState extends State<ExploreScreen>
 
     _followDeviceLocation = false;
 
+    _closeSuggestions();
     FocusManager.instance.primaryFocus?.unfocus();
 
     final provider = context.read<WorkshopProvider>();
-    provider.setSearchQuery(query);
 
     // Correspondências locais não encerram a descoberta dos demais resultados.
     await provider.searchWorkshops(query: query);
@@ -217,6 +299,7 @@ class _ExploreScreenState extends State<ExploreScreen>
     _autoSearchDebounce?.cancel();
     _followDeviceLocation = true;
     _cityController.clear();
+    _closeSuggestions();
     FocusManager.instance.primaryFocus?.unfocus();
     final provider = context.read<WorkshopProvider>();
     // Se a localização do dispositivo já estiver disponível, move a câmera imediatamente sem esperar
@@ -340,12 +423,30 @@ class _ExploreScreenState extends State<ExploreScreen>
     );
   }
 
-  void _clearFilters() {
+  /// Volta ao início: sem filtros e na região do usuário, com o raio padrão.
+  Future<void> _clearFilters() async {
+    _mapSearchVersion++;
+    _autoSearchDebounce?.cancel();
     _cityController.clear();
+    _closeSuggestions();
     final provider = context.read<WorkshopProvider>();
-    provider.setSearchQuery('');
-    provider.setSelectedCategory(null);
     setState(() {});
+    final target = provider.deviceLocation ?? provider.searchCenter;
+    if (target != null && _mapReady) _mapController.move(target, 14);
+    await provider.resetSearch();
+  }
+
+  Future<void> _searchTermAsPlace(String term) async {
+    final version = ++_mapSearchVersion;
+    final provider = context.read<WorkshopProvider>();
+    _followDeviceLocation = false;
+    await provider.searchWorkshops(city: term);
+    if (mounted &&
+        version == _mapSearchVersion &&
+        provider.errorMessage == null &&
+        provider.searchCenter != null) {
+      _mapController.move(provider.searchCenter!, 14);
+    }
   }
 
   @override
@@ -380,26 +481,42 @@ class _ExploreScreenState extends State<ExploreScreen>
         provider.searchCenter != null ||
         resultCenter != null;
 
-    final markers = results
-        .where((w) => w.latitude != null && w.longitude != null)
-        .map((w) => Marker(
-              point: LatLng(w.latitude!, w.longitude!),
-              width: w.isCustomRegistered ? 56 : 50,
-              height: w.isCustomRegistered ? 62 : 54,
-              rotate: true,
-              child: WorkshopPinMarker(
-                workshop: w,
-                onTap: () => _onTapWorkshopPin(w),
-              ),
-            ))
-        .toList();
+    final markers = <Marker>[
+      for (final cluster in clusterMarkers(locatedResults,
+          pointOf: (w) => LatLng(w.latitude!, w.longitude!),
+          zoom: _clusterZoom))
+        if (cluster.isSingle)
+          Marker(
+            point: cluster.center,
+            width: cluster.items.single.isCustomRegistered ? 56 : 50,
+            height: cluster.items.single.isCustomRegistered ? 62 : 54,
+            rotate: true,
+            child: WorkshopPinMarker(
+              workshop: cluster.items.single,
+              onTap: () => _onTapWorkshopPin(cluster.items.single),
+            ),
+          )
+        else
+          Marker(
+            point: cluster.center,
+            width: 48,
+            height: 48,
+            rotate: true,
+            child: _ClusterMarker(
+              count: cluster.items.length,
+              onTap: () => _animatedMapMove(
+                  destLocation: cluster.center,
+                  destZoom: math.min(18, _mapController.camera.zoom + 2)),
+            ),
+          ),
+    ];
 
     return LayoutBuilder(builder: (context, constraints) {
       final isDesktop = constraints.maxWidth >= 840;
       final panelTop = isDesktop ? 126.0 : 76.0;
-      final panelHeight = isDesktop
+      double panelHeightFor(double extent) => isDesktop
           ? 0.0
-          : (constraints.maxHeight - topInset - panelTop) * _sheetExtent;
+          : (constraints.maxHeight - topInset - panelTop) * extent;
       final mapLeft = isDesktop ? 408.0 : 0.0;
       return Scaffold(
         body: Stack(
@@ -417,6 +534,9 @@ class _ExploreScreenState extends State<ExploreScreen>
                         setState(() {
                           _mapRotation = camera.rotation;
                         });
+                      }
+                      if ((_clusterZoom - camera.zoom).abs() >= 0.5) {
+                        setState(() => _clusterZoom = camera.zoom);
                       }
                       if (hasGesture) {
                         _onMapCameraMoved(camera.center, camera.zoom);
@@ -575,14 +695,10 @@ class _ExploreScreenState extends State<ExploreScreen>
                       height: 56,
                       child: TextField(
                         controller: _cityController,
+                        focusNode: _searchFocus,
                         textAlignVertical: TextAlignVertical.center,
                         textInputAction: TextInputAction.search,
-                        onChanged: (value) {
-                          setState(() {});
-                          context
-                              .read<WorkshopProvider>()
-                              .setSearchQuery(value);
-                        },
+                        onChanged: _onSearchTextChanged,
                         onSubmitted: (_) => _performSearch(),
                         decoration: InputDecoration(
                           filled: false,
@@ -607,9 +723,12 @@ class _ExploreScreenState extends State<ExploreScreen>
                                       const Icon(Icons.clear_rounded, size: 20),
                                   onPressed: () {
                                     _cityController.clear();
-                                    context
-                                        .read<WorkshopProvider>()
-                                        .setSearchQuery('');
+                                    final provider =
+                                        context.read<WorkshopProvider>();
+                                    provider.setSearchQuery('');
+                                    if (_searchFocus.hasFocus) {
+                                      provider.updateSuggestions('');
+                                    }
                                     setState(() {});
                                   },
                                 ),
@@ -797,8 +916,9 @@ class _ExploreScreenState extends State<ExploreScreen>
                 top: topInset + panelTop,
                 child: NotificationListener<DraggableScrollableNotification>(
                   onNotification: (notification) {
-                    if ((_sheetExtent - notification.extent).abs() > 0.005) {
-                      setState(() => _sheetExtent = notification.extent);
+                    if ((_sheetExtent.value - notification.extent).abs() >
+                        0.005) {
+                      _sheetExtent.value = notification.extent;
                     }
                     return false;
                   },
@@ -834,6 +954,14 @@ class _ExploreScreenState extends State<ExploreScreen>
                 ),
               ),
 
+            // Botões e avisos ancorados ao painel: só este trecho é
+            // reconstruído enquanto o painel é arrastado.
+            Positioned.fill(
+              child: ValueListenableBuilder<double>(
+                valueListenable: _sheetExtent,
+                builder: (context, sheetExtent, _) {
+                  final panelHeight = panelHeightFor(sheetExtent);
+                  return Stack(children: [
             // 4b. BOTÃO FLUTUANTE BÚSSOLA (RESTAURA O NORTE QUANDO O MAPA É GIRADO)
             if (_mapRotation.abs() > 2.0)
               Positioned(
@@ -841,9 +969,9 @@ class _ExploreScreenState extends State<ExploreScreen>
                 bottom: panelHeight + 68,
                 child: AnimatedOpacity(
                   duration: const Duration(milliseconds: 150),
-                  opacity: (!isDesktop && _sheetExtent > 0.78) ? 0.0 : 1.0,
+                  opacity: (!isDesktop && sheetExtent > 0.78) ? 0.0 : 1.0,
                   child: IgnorePointer(
-                    ignoring: (!isDesktop && _sheetExtent > 0.78),
+                    ignoring: (!isDesktop && sheetExtent > 0.78),
                     child: Material(
                       elevation: 4,
                       shadowColor:
@@ -892,9 +1020,9 @@ class _ExploreScreenState extends State<ExploreScreen>
               bottom: panelHeight + 12,
               child: AnimatedOpacity(
                 duration: const Duration(milliseconds: 150),
-                opacity: (!isDesktop && _sheetExtent > 0.78) ? 0.0 : 1.0,
+                opacity: (!isDesktop && sheetExtent > 0.78) ? 0.0 : 1.0,
                 child: IgnorePointer(
-                  ignoring: (!isDesktop && _sheetExtent > 0.78),
+                  ignoring: (!isDesktop && sheetExtent > 0.78),
                   child: Material(
                     elevation: 4,
                     shadowColor:
@@ -944,9 +1072,9 @@ class _ExploreScreenState extends State<ExploreScreen>
                 bottom: panelHeight + 14,
                 child: AnimatedOpacity(
                   duration: const Duration(milliseconds: 150),
-                  opacity: (!isDesktop && _sheetExtent > 0.78) ? 0.0 : 1.0,
+                  opacity: (!isDesktop && sheetExtent > 0.78) ? 0.0 : 1.0,
                   child: IgnorePointer(
-                    ignoring: (!isDesktop && _sheetExtent > 0.78),
+                    ignoring: (!isDesktop && sheetExtent > 0.78),
                     child: Align(
                       alignment: Alignment.centerLeft,
                       child: SearchStatus(
@@ -971,6 +1099,27 @@ class _ExploreScreenState extends State<ExploreScreen>
                   ),
                 ),
               ),
+                  ]);
+                },
+              ),
+            ),
+
+            // SUGESTÕES DE BUSCA (acima de todos os demais elementos)
+            if (_searchFocus.hasFocus &&
+                (provider.suggestions.isNotEmpty ||
+                    provider.suggestionsLoading))
+              Positioned(
+                top: topInset + (isDesktop ? 62 : 12) + 62,
+                left: mapLeft + _kMapFloatingPadding,
+                right: _kMapFloatingPadding,
+                child: _SuggestionPanel(
+                  suggestions: provider.suggestions,
+                  loading: provider.suggestionsLoading,
+                  maxHeight: math.max(
+                      160.0, constraints.maxHeight - topInset - 280),
+                  onSelected: _onSuggestionSelected,
+                ),
+              ),
           ],
         ),
       );
@@ -986,14 +1135,11 @@ class _ExploreScreenState extends State<ExploreScreen>
       Vehicle? vehicle,
       bool isDark,
       bool desktop) {
-    final isSearching = _cityController.text.trim().isNotEmpty ||
-        provider.selectedCategory != null ||
+    // Somente a busca aplicada muda o painel; o texto em digitação, não.
+    final isSearching = provider.selectedCategory != null ||
         provider.searchQuery.trim().isNotEmpty;
-    return ListView(
-      controller: scrollController,
-      padding: EdgeInsets.only(
-        bottom: 24 + MediaQuery.paddingOf(context).bottom,
-      ),
+    final header = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!desktop)
           // Puxador central
@@ -1008,7 +1154,6 @@ class _ExploreScreenState extends State<ExploreScreen>
               ),
             ),
           ),
-
         if (!provider.isLoading &&
             provider.errorMessage != null &&
             results.isEmpty &&
@@ -1025,7 +1170,6 @@ class _ExploreScreenState extends State<ExploreScreen>
               ),
             ),
           ),
-
         if (provider.isLoading && results.isEmpty)
           const Padding(
             padding: EdgeInsets.all(20),
@@ -1040,18 +1184,43 @@ class _ExploreScreenState extends State<ExploreScreen>
           ),
         // RENDERIZAÇÃO CONDICIONAL: MODO BUSCA vs DISCOVERY HUB
         if (isSearching)
-          _buildSearchResultsView(context, isDark, provider, results)
+          _buildSearchResultsHeader(context, isDark, provider, results)
         else
-          _buildDiscoveryHubView(context, vehicle, results, desktop),
+          _buildDiscoveryHubHeader(context, vehicle, results, desktop),
       ],
+    );
+    final footer = isSearching
+        ? const SizedBox.shrink()
+        : _buildDiscoveryHubFooter(context, vehicle, desktop);
+    // Construção preguiçosa: só os itens visíveis da lista são montados.
+    return ListView.builder(
+      controller: scrollController,
+      padding: EdgeInsets.only(
+        bottom: 24 + MediaQuery.paddingOf(context).bottom,
+      ),
+      itemCount: results.length + 2,
+      itemBuilder: (context, index) {
+        if (index == 0) return header;
+        if (index == results.length + 1) return footer;
+        final workshop = results[index - 1];
+        return WorkshopListTile(
+            key: ValueKey(workshop.id), workshop: workshop);
+      },
     );
   }
 
-  Widget _buildDiscoveryHubView(BuildContext context, Vehicle? vehicle,
+  String _distanceCaption(WorkshopProvider provider) =>
+      provider.distanceFromDevice
+          ? 'Distância a partir de você'
+          : 'Distância a partir do centro da área buscada';
+
+  Widget _buildDiscoveryHubHeader(BuildContext context, Vehicle? vehicle,
       List<Workshop> results, bool desktop) {
     final colors = Theme.of(context).colorScheme;
-    final loading = context.watch<WorkshopProvider>().isLoading;
+    final provider = context.watch<WorkshopProvider>();
+    final loading = provider.isLoading;
     final compact = MediaQuery.sizeOf(context).height < 650;
+    final areaLabel = provider.areaLabel;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
         padding: EdgeInsets.fromLTRB(20, desktop ? 20 : 14, 20, 12),
@@ -1083,14 +1252,20 @@ class _ExploreScreenState extends State<ExploreScreen>
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Row(children: [
             Expanded(
-                child: Text('Oficinas na região',
+                child: Text(
+                    areaLabel == null
+                        ? 'Oficinas na região'
+                        : 'Oficinas em $areaLabel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleMedium)),
             _buildSortMenu(context),
           ])),
       if (results.isNotEmpty)
         Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-            child: Text('${results.length} opções no mapa',
+            child: Text(
+                '${results.length} opções no mapa · ${_distanceCaption(provider)}',
                 style:
                     TextStyle(fontSize: 12, color: colors.onSurfaceVariant))),
       if (results.isEmpty && !loading)
@@ -1110,7 +1285,12 @@ class _ExploreScreenState extends State<ExploreScreen>
                   icon: const Icon(Icons.my_location_rounded, size: 18),
                   label: const Text('Usar minha localização')),
             ])),
-      ...results.map((w) => WorkshopListTile(workshop: w)),
+    ]);
+  }
+
+  Widget _buildDiscoveryHubFooter(
+      BuildContext context, Vehicle? vehicle, bool desktop) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (!desktop) const SizedBox(height: 12),
       if (!desktop) _buildGarageShortcut(context, vehicle),
       Padding(
@@ -1228,13 +1408,16 @@ class _ExploreScreenState extends State<ExploreScreen>
     );
   }
 
-  /// Visão 2: MODO RESULTADOS DE BUSCA (Filtros Ativos, Contagem e Lista Completa)
-  Widget _buildSearchResultsView(
+  /// Visão 2: MODO RESULTADOS DE BUSCA (filtros ativos, contagem e estado vazio)
+  Widget _buildSearchResultsHeader(
     BuildContext context,
     bool isDark,
     WorkshopProvider provider,
     List<Workshop> results,
   ) {
+    final colors = Theme.of(context).colorScheme;
+    final query = provider.searchQuery;
+    final signedIn = context.watch<AuthProvider>().isAuthenticated;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1254,16 +1437,16 @@ class _ExploreScreenState extends State<ExploreScreen>
                       avatar: Icon(
                         provider.selectedCategory!.icon,
                         size: 16,
-                        color: Theme.of(context).colorScheme.primary,
+                        color: colors.primary,
                       ),
                       label: Text(provider.selectedCategory!.label),
                       deleteIcon: const Icon(Icons.close_rounded, size: 16),
                       onDeleted: () => provider.setSelectedCategory(null),
                     ),
-                  if (provider.searchQuery.isNotEmpty)
+                  if (query.isNotEmpty)
                     Chip(
                       avatar: const Icon(Icons.search_rounded, size: 16),
-                      label: Text('"${provider.searchQuery}"'),
+                      label: Text('"$query"'),
                       deleteIcon: const Icon(Icons.close_rounded, size: 16),
                       onDeleted: () {
                         _cityController.clear();
@@ -1272,14 +1455,28 @@ class _ExploreScreenState extends State<ExploreScreen>
                     ),
                 ],
               ),
-              TextButton.icon(
-                onPressed: _clearFilters,
-                icon: const Icon(Icons.refresh_rounded, size: 16),
-                label: const Text(
-                  'Voltar ao início',
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+              Wrap(spacing: 4, children: [
+                TextButton.icon(
+                  onPressed: _clearFilters,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text(
+                    'Voltar ao início',
+                    style:
+                        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                  ),
                 ),
-              ),
+                // A busca por nome não descarta a outra intenção possível.
+                if (provider.isNameSearch && results.isNotEmpty)
+                  TextButton.icon(
+                    onPressed: () => _searchTermAsPlace(query),
+                    icon: const Icon(Icons.place_outlined, size: 16),
+                    label: const Text(
+                      'Buscar como cidade ou bairro',
+                      style: TextStyle(
+                          fontSize: 12.5, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+              ]),
             ],
           ),
         ),
@@ -1298,11 +1495,12 @@ class _ExploreScreenState extends State<ExploreScreen>
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 2, 20, 8),
           child: Text(
-            '${results.length} ${results.length == 1 ? 'oficina encontrada' : 'oficinas encontradas'}',
-            style: const TextStyle(
+            '${results.length} ${results.length == 1 ? 'oficina encontrada' : 'oficinas encontradas'}'
+            '${results.isEmpty ? '' : ' · ${_distanceCaption(provider)}'}',
+            style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w700,
-              color: AppColors.slateMuted,
+              color: colors.onSurfaceVariant,
             ),
           ),
         ),
@@ -1318,31 +1516,30 @@ class _ExploreScreenState extends State<ExploreScreen>
                   Icon(
                     Icons.store_mall_directory_outlined,
                     size: 46,
-                    color: isDark ? Colors.white38 : AppColors.slateMuted,
+                    color: colors.onSurfaceVariant,
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    provider.searchQuery.isNotEmpty
-                        ? 'Nenhuma oficina encontrada para "${provider.searchQuery}" nesta região.'
+                    query.isNotEmpty
+                        ? 'Nenhuma oficina encontrada para "$query" nesta região.'
                         : 'Nenhuma oficina encontrada nesta categoria ou região.',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                         fontSize: 15, fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
+                  Text(
                     'Experimente outro serviço, limpe os filtros ou mova o mapa.',
                     textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 13, color: AppColors.slateMuted),
+                    style:
+                        TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
                   ),
                   const SizedBox(height: 16),
-                  if (provider.searchQuery.isNotEmpty) ...[
+                  if (query.isNotEmpty) ...[
                     FilledButton.icon(
-                      onPressed: () => _openWorkshopRegistration(
-                        prefilledName: provider.searchQuery,
-                      ),
-                      icon: const Icon(Icons.add_business_rounded, size: 18),
-                      label: Text('Cadastrar "${provider.searchQuery}"'),
+                      onPressed: () => _searchTermAsPlace(query),
+                      icon: const Icon(Icons.place_outlined, size: 18),
+                      label: Text('Buscar "$query" como cidade'),
                     ),
                     const SizedBox(height: 8),
                   ],
@@ -1350,13 +1547,162 @@ class _ExploreScreenState extends State<ExploreScreen>
                     onPressed: _clearFilters,
                     child: const Text('Limpar filtros e ver todas'),
                   ),
+                  // Cadastro exige conta: fica por último e só para logados.
+                  if (query.isNotEmpty && signedIn)
+                    TextButton.icon(
+                      onPressed: () => _openWorkshopRegistration(
+                        prefilledName: query,
+                      ),
+                      icon: const Icon(Icons.add_business_rounded, size: 18),
+                      label: Text('Cadastrar "$query"'),
+                    ),
                 ],
               ),
             ),
-          )
-        else
-          ...results.map((w) => WorkshopListTile(workshop: w)),
+          ),
       ],
+    );
+  }
+}
+
+/// Marcador de grupo: várias oficinas próximas na tela.
+class _ClusterMarker extends StatelessWidget {
+  const _ClusterMarker({required this.count, required this.onTap});
+  final int count;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      label: '$count oficinas nesta área. Toque para aproximar.',
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Center(
+          child: Container(
+            width: 42,
+            height: 42,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: colors.primary,
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 2.5),
+              boxShadow: [
+                BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.28),
+                    blurRadius: 6,
+                    offset: const Offset(0, 2)),
+              ],
+            ),
+            child: ExcludeSemantics(
+              child: Text(
+                count > 99 ? '99+' : '$count',
+                style: TextStyle(
+                    color: colors.onPrimary,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 13),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Lista de sugestões sob o campo de busca.
+class _SuggestionPanel extends StatelessWidget {
+  const _SuggestionPanel({
+    required this.suggestions,
+    required this.loading,
+    required this.maxHeight,
+    required this.onSelected,
+  });
+
+  final List<SearchSuggestion> suggestions;
+  final bool loading;
+  final double maxHeight;
+  final ValueChanged<SearchSuggestion> onSelected;
+
+  static IconData _icon(SearchSuggestion s) => switch (s.kind) {
+        SuggestionKind.recent => Icons.history_rounded,
+        SuggestionKind.category => s.category!.icon,
+        SuggestionKind.workshop => Icons.build_circle_outlined,
+        SuggestionKind.place => Icons.place_outlined,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      elevation: 6,
+      color: colors.surface,
+      shadowColor: Colors.black.withValues(alpha: 0.2),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadii.card),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (loading)
+                const LinearProgressIndicator(
+                    minHeight: 2, backgroundColor: Colors.transparent),
+              for (final suggestion in suggestions)
+                InkWell(
+                  onTap: () => onSelected(suggestion),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    child: Row(children: [
+                      Icon(_icon(suggestion),
+                          size: 20,
+                          color: suggestion.kind == SuggestionKind.recent
+                              ? colors.onSurfaceVariant
+                              : colors.primary),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(suggestion.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600)),
+                            if (suggestion.subtitle.isNotEmpty)
+                              Text(suggestion.subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: colors.onSurfaceVariant)),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.north_west_rounded,
+                          size: 16, color: colors.onSurfaceVariant),
+                    ]),
+                  ),
+                ),
+              if (loading && suggestions.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Text('Buscando sugestões…',
+                      style: TextStyle(
+                          fontSize: 13, color: colors.onSurfaceVariant)),
+                ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

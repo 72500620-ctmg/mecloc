@@ -66,6 +66,9 @@ class WorkshopDiscoveryService {
   /// Prazo total da busca por nome; fontes lentas são abandonadas.
   static const nameSearchDeadline = Duration(seconds: 8);
 
+  /// Espera pelo Overpass quando outra fonte já trouxe resultados.
+  static const nameSearchGrace = Duration(milliseconds: 1500);
+
   /// Atraso antes de pedir uma prévia ao Photon enquanto o Overpass não responde.
   static const previewDelay = Duration(milliseconds: 2500);
 
@@ -111,7 +114,10 @@ class WorkshopDiscoveryService {
       rethrow;
     }
     _ensureCurrent(epoch);
-    final remaining = nameSearchDeadline - DateTime.now().difference(started);
+    // Com resultados em mãos, o Overpass ganha só uma curta tolerância; sem
+    // nenhum, vale esperar até o prazo total.
+    final budget = byId.isEmpty ? nameSearchDeadline : nameSearchGrace;
+    final remaining = budget - DateTime.now().difference(started);
     WorkshopSearchResult? exact;
     if (remaining > Duration.zero) {
       exact = await overpass.timeout(remaining, onTimeout: () => null);
