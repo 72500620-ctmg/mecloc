@@ -465,6 +465,15 @@ class _ExploreScreenState extends State<ExploreScreen>
     } else if (_sortOrder == 2) {
       results
           .sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    } else if (_sortOrder == 3) {
+      // Sem avaliações vai para o fim; empates seguem a ordem por distância.
+      results.sort((a, b) {
+        final byRating = (b.rating ?? -1).compareTo(a.rating ?? -1);
+        return byRating != 0
+            ? byRating
+            : (a.distanceKm ?? double.infinity)
+                .compareTo(b.distanceKm ?? double.infinity);
+      });
     }
     final locatedResults = results
         .where((w) => w.latitude != null && w.longitude != null)
@@ -1137,7 +1146,9 @@ class _ExploreScreenState extends State<ExploreScreen>
       bool desktop) {
     // Somente a busca aplicada muda o painel; o texto em digitação, não.
     final isSearching = provider.selectedCategory != null ||
-        provider.searchQuery.trim().isNotEmpty;
+        provider.searchQuery.trim().isNotEmpty ||
+        provider.onlyOpenNow ||
+        provider.onlyCompatibleWithVehicle;
     final header = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1379,7 +1390,38 @@ class _ExploreScreenState extends State<ExploreScreen>
               onSelected: (_) => provider.setSelectedCategory(category),
               materialTapTargetSize: MaterialTapTargetSize.padded,
             ));
-      }).toList()),
+      }).toList()
+            ..addAll([
+              Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: FilterChip(
+                    avatar: Icon(Icons.schedule_rounded,
+                        size: 17,
+                        color: provider.onlyOpenNow
+                            ? colors.onPrimaryContainer
+                            : colors.onSurfaceVariant),
+                    label: const Text('Aberto agora'),
+                    selected: provider.onlyOpenNow,
+                    showCheckmark: false,
+                    onSelected: (_) => provider.toggleOnlyOpenNow(),
+                    materialTapTargetSize: MaterialTapTargetSize.padded,
+                  )),
+              if (context.watch<VehicleProvider>().activeVehicle != null)
+                Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      avatar: Icon(Icons.directions_car_outlined,
+                          size: 17,
+                          color: provider.onlyCompatibleWithVehicle
+                              ? colors.onPrimaryContainer
+                              : colors.onSurfaceVariant),
+                      label: const Text('Compatível com meu veículo'),
+                      selected: provider.onlyCompatibleWithVehicle,
+                      showCheckmark: false,
+                      onSelected: (_) => provider.toggleOnlyCompatible(),
+                      materialTapTargetSize: MaterialTapTargetSize.padded,
+                    )),
+            ])),
     );
   }
 
@@ -1403,6 +1445,10 @@ class _ExploreScreenState extends State<ExploreScreen>
             value: 2,
             checked: _sortOrder == 2,
             child: const Text('Nome da oficina')),
+        CheckedPopupMenuItem(
+            value: 3,
+            checked: _sortOrder == 3,
+            child: const Text('Mais bem avaliadas')),
       ],
       icon: const Icon(Icons.sort_rounded, size: 21),
     );

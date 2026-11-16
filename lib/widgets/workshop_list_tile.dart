@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/workshop.dart';
 import '../providers/workshop_provider.dart';
 import '../theme/app_theme.dart';
+import '../utils/opening_hours.dart';
 import 'whatsapp_quote_modal.dart';
 import 'workshop_detail_sheet.dart';
 
@@ -137,10 +138,34 @@ class _WorkshopListTileState extends State<WorkshopListTile> {
                                   const Icon(Icons.star_rounded,
                                       size: 15, color: AppColors.amberGold),
                                   const SizedBox(width: 3),
-                                  Text(workshop.rating!.toStringAsFixed(1),
+                                  Text(
+                                      workshop.ratingCount == null
+                                          ? workshop.rating!.toStringAsFixed(1)
+                                          : '${workshop.rating!.toStringAsFixed(1)} (${workshop.ratingCount})',
                                       style: const TextStyle(
                                           fontSize: 12,
                                           fontWeight: FontWeight.w700)),
+                                ]),
+                              // Só afirma o estado quando o horário é conhecido.
+                              if (isOpenAt(workshop.openingHours, DateTime.now())
+                                  case final open?)
+                                Text(open ? 'Aberto agora' : 'Fechado agora',
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: open
+                                            ? AppColors.forest
+                                            : colors.error)),
+                              if (workshop.isVerified)
+                                Row(mainAxisSize: MainAxisSize.min, children: [
+                                  Icon(Icons.verified_rounded,
+                                      size: 14, color: colors.primary),
+                                  const SizedBox(width: 3),
+                                  Text('Verificada',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: colors.primary)),
                                 ]),
                               if (workshop.isCustomRegistered)
                                 Text('OFICINA PARCEIRA',

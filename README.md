@@ -25,14 +25,14 @@ O **MecLoc** é uma plataforma móvel e web desenvolvida em Flutter voltada a mo
 
 | # | Requisito Obrigatório | Onde está implementado no app |
 |---|---|---|
-| **1** | **Pelo menos 4 telas com `Navigator.push` e `pop`** | Implementado com fluxo completo de ida e volta em: <br>• [`WorkshopDetailScreen`](lib/screens/workshop_detail_screen.dart) (detalhes da oficina)<br>• [`WorkshopRegistrationScreen`](lib/screens/workshop_registration_screen.dart) (cadastro de oficina parceira)<br>• [`QuotesScreen`](lib/screens/quotes_screen.dart) (histórico de cotações)<br>• [`LoginScreen`](lib/screens/auth/login_screen.dart) (login)<br>• [`RegisterScreen`](lib/screens/auth/register_screen.dart) (cadastro de usuário)<br>• [`SettingsScreen`](lib/screens/settings_screen.dart) e [`VehicleScreen`](lib/screens/vehicle_screen.dart). |
+| **1** | **Pelo menos 4 telas com `Navigator.push` e `pop`** | Implementado com fluxo completo de ida e volta em: <br>• [`WorkshopRegistrationScreen`](lib/screens/workshop_registration_screen.dart) (cadastro de oficina parceira)<br>• [`QuotesScreen`](lib/screens/quotes_screen.dart) (histórico de cotações)<br>• [`LoginScreen`](lib/screens/auth/login_screen.dart) (login)<br>• [`RegisterScreen`](lib/screens/auth/register_screen.dart) (cadastro de usuário)<br>• [`SettingsScreen`](lib/screens/settings_screen.dart) e [`VehicleScreen`](lib/screens/vehicle_screen.dart). |
 | **2** | **API REST com `http` e `async/await`; dados dinâmicos** | Centralizado em [`lib/services/open_street_map_service.dart`](lib/services/open_street_map_service.dart) usando o pacote `http` (`Client.get` e `Client.post`) com `async/await` consultando as APIs públicas Nominatim, Photon e Overpass para geocodificação e busca em tempo real de estabelecimentos automotivos. |
 | **3** | **Loading e erro visíveis na UI** | • **Loading:** Indicadores circulares (`CircularProgressIndicator`) na busca de oficinas ([`ExploreScreen`](lib/screens/explore_screen.dart)), nos botões de formulário e no carregamento da geolocalização.<br>• **Erro:** Componente dedicado [`AppNotice`](lib/widgets/app_notice.dart) com botão "Tentar novamente" em falhas de conexão/rede e `SnackBar` informativos com mensagens amigáveis em erros de autenticação e validação. |
 | **4** | **Formulário com `Form` e `validator`** | • Cadastro de oficina parceira em [`WorkshopRegistrationScreen`](lib/screens/workshop_registration_screen.dart) utilizando `Form`, `GlobalKey<FormState>()`, e `TextFormField` com validadores de nome, telefone WhatsApp e endereço.<br>• Formulário de cadastro de veículos com validação de campos obrigatórios em [`VehicleScreen`](lib/screens/vehicle_screen.dart). |
 | **5** | **Lista dinâmica com `ListView.builder`** | • Histórico dinâmico de cotações e status em [`QuotesScreen`](lib/screens/quotes_screen.dart) (`ListView.builder`).<br>• Linha do tempo de atividades e revisões em [`ActivityScreen`](lib/screens/activity_screen.dart) (`ListView.builder`).<br>• Lista de oficinas filtradas dentro do painel arrastável (`DraggableScrollableSheet`). |
 | **6** | **`SharedPreferences` com persistência ao reiniciar** | Persistência local comprovada em 4 providers independentes:<br>• [`WorkshopProvider`](lib/providers/workshop_provider.dart): salva oficinas favoritas e histórico de termos pesquisados.<br>• [`VehicleProvider`](lib/providers/vehicle_provider.dart): salva os veículos da garagem, veículo ativo e odômetro/km.<br>• [`ThemeProvider`](lib/providers/theme_provider.dart): persiste a escolha de tema (Claro, Escuro ou Sistema).<br>• [`QuotesProvider`](lib/providers/quotes_provider.dart): armazena o histórico e status de cotações solicitadas. |
 | **7** | **Provider: Telas, HTTP e Prefs separados** | Arquitetura desacoplada em 3 camadas limpas:<br>• **Apresentação:** `lib/screens/` e `lib/widgets/`<br>• **Gerenciamento de Estado:** `lib/providers/` (`WorkshopProvider`, `VehicleProvider`, `QuotesProvider`, `ThemeProvider`, `AuthProvider`)<br>• **Serviços & HTTP:** `lib/services/` (`OpenStreetMapService`, `LocationService`) |
-| **8** | **App abre e percorre o fluxo sem crashar** | Suíte de testes com **24 testes automatizados aprovados** (`flutter test`), análise estática sem erros (`dart analyze`) e compilação de release web/mobile validada sem exceções de renderização. |
+| **8** | **App abre e percorre o fluxo sem crashar** | Suíte de testes com **138 testes automatizados aprovados** (`flutter test`), análise estática sem erros (`dart analyze`) e compilação de release web/mobile validada sem exceções de renderização. |
 
 ---
 
@@ -46,14 +46,14 @@ O aplicativo consome **APIs públicas REST** (sem necessidade de chave de API pr
 2. **Photon Geocoder (Komoot):**
    - **URL Base:** `https://photon.komoot.io/api`
    - **Método:** `GET`
-   - **Função:** Contingência rápida quando o Nominatim apresenta limitação de taxa.
+   - **Função:** Sugestões durante a digitação (locais e oficinas), busca por nome tolerante a erros e contingência quando o Overpass não responde.
 3. **Overpass API:**
-   - **URL Base:** `https://overpass-api.de/api/interpreter` (com fallbacks para `kumi.systems` e `openstreetmap.fr`)
+   - **URL Base:** `https://overpass-api.de/api/interpreter` (com contingência em `overpass.private.coffee`)
    - **Método:** `POST`
    - **Função:** Consulta geoespacial (raio de 8 km) buscando tags automotivas (`shop=car_repair`, `amenity=car_wash`, etc.).
 4. **Google Firebase (Cloud Firestore & Auth):**
    - **Auth:** E-mail/Senha e Google Sign-In.
-   - **Firestore:** Coleções `workshops` (oficinas parceiras cadastradas) e `quotes` (cotações na nuvem).
+   - **Firestore:** Coleções `workshops` (oficinas cadastradas), `workshop_reviews` (avaliações, uma por usuário) e `quotes` (cotações, visíveis apenas ao dono). As regras estão em [`firestore.rules`](firestore.rules).
 
 ---
 
@@ -82,6 +82,21 @@ flutter test
 # 5. Executar o aplicativo no navegador (ou emulador)
 flutter run -d chrome
 ```
+
+### Configuração opcional (chaves e contato)
+Nenhuma chave fica no código. Os valores abaixo são informados na compilação; sem eles o app funciona com os tiles padrão do OpenStreetMap.
+
+```bash
+cp .env.example .env        # preencha os valores; o .env não é versionado
+flutter run -d chrome --dart-define-from-file=.env
+```
+
+| Variável | Uso |
+|---|---|
+| `STADIA_MAPS_API_KEY` | Tiles do Stadia Maps (restrinja a chave por domínio/app no painel). |
+| `OSM_CONTACT_URL` / `OSM_CONTACT_EMAIL` | Contato enviado ao Nominatim, exigido pela política de uso do OSM. |
+
+Para publicar as regras do Firestore: `firebase deploy --only firestore:rules`.
 
 ---
 
@@ -115,7 +130,6 @@ lib/
 │   ├── quotes_screen.dart        # Histórico de cotações com filtros
 │   ├── settings_screen.dart      # Configurações de tema e sistema
 │   ├── vehicle_screen.dart       # Garagem inteligente e revisões preventivas
-│   ├── workshop_detail_screen.dart # Detalhes da oficina e atalho de rotas
 │   └── workshop_registration_screen.dart # Formulário com validação para oficinas
 ├── services/                     # Serviços de rede e sensores externos
 │   ├── location_service.dart     # Serviço de captura de coordenadas GPS

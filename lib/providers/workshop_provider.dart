@@ -11,6 +11,7 @@ import '../models/vehicle.dart';
 import '../models/workshop.dart';
 import '../models/workshop_search_result.dart';
 import '../utils/friendly_error.dart';
+import '../utils/opening_hours.dart';
 import '../utils/search_text.dart';
 import '../services/location_service.dart';
 import '../services/open_street_map_service.dart';
@@ -106,6 +107,7 @@ class WorkshopProvider extends ChangeNotifier {
   WorkshopCategory? _selectedCategory;
   Workshop? _selectedWorkshop;
   bool _onlyCompatibleWithVehicle = false;
+  bool _onlyOpenNow = false;
 
   List<Workshop> get workshops => List.unmodifiable(_workshops);
   bool get isLoading => _isLoading;
@@ -157,6 +159,7 @@ class WorkshopProvider extends ChangeNotifier {
   WorkshopCategory? get selectedCategory => _selectedCategory;
   Workshop? get selectedWorkshop => _selectedWorkshop;
   bool get onlyCompatibleWithVehicle => _onlyCompatibleWithVehicle;
+  bool get onlyOpenNow => _onlyOpenNow;
 
   List<Workshop> get favoriteWorkshops {
     final list = <Workshop>[];
@@ -598,6 +601,7 @@ class WorkshopProvider extends ChangeNotifier {
     _nameResultIds = null;
     _areaLabel = null;
     _onlyCompatibleWithVehicle = false;
+    _onlyOpenNow = false;
     final target = _deviceLocation ?? _searchCenter;
     if (target == null) {
       notifyListeners();
@@ -738,6 +742,12 @@ class WorkshopProvider extends ChangeNotifier {
   }
 
   void selectWorkshop(Workshop? workshop) => setSelectedWorkshop(workshop);
+
+  /// Mantém apenas oficinas com horário conhecido e abertas neste momento.
+  void toggleOnlyOpenNow() {
+    _onlyOpenNow = !_onlyOpenNow;
+    notifyListeners();
+  }
 
   void toggleOnlyCompatible() {
     _onlyCompatibleWithVehicle = !_onlyCompatibleWithVehicle;
@@ -1015,6 +1025,7 @@ class WorkshopProvider extends ChangeNotifier {
       return w;
     }).toList();
     final categoryQuery = Workshop.categoryForSearch(_searchQuery);
+    final now = DateTime.now();
     final result = all.where((w) {
       if (w.isExcludedFromDiscovery || !_withinCurrentArea(w)) return false;
       if (_selectedCategory != null && !w.matchesCategory(_selectedCategory!)) {
@@ -1026,6 +1037,7 @@ class WorkshopProvider extends ChangeNotifier {
           !_matchesText(w, _searchQuery)) {
         return false;
       }
+      if (_onlyOpenNow && isOpenAt(w.openingHours, now) != true) return false;
       if (_onlyCompatibleWithVehicle &&
           activeVehicle != null &&
           w.calculateCompatibility(activeVehicle).percentage < 90) {
