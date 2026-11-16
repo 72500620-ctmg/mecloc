@@ -15,6 +15,7 @@ class QuoteRequest {
     this.workshopPhone,
     this.workshopAddress,
     this.vehicleDetails,
+    this.userId,
   });
 
   final String id;
@@ -30,6 +31,9 @@ class QuoteRequest {
   final String? workshopPhone;
   final String? workshopAddress;
   final String? vehicleDetails;
+
+  /// Dono da cotação. Nulo para cotações de visitante, que ficam só no aparelho.
+  final String? userId;
 
   String get statusLabel {
     switch (status) {
@@ -77,6 +81,7 @@ class QuoteRequest {
         'workshopPhone': workshopPhone,
         'workshopAddress': workshopAddress,
         'vehicleDetails': vehicleDetails,
+        if (userId != null) 'userId': userId,
       };
 
   factory QuoteRequest.fromJson(Map<String, dynamic> json) {
@@ -96,6 +101,7 @@ class QuoteRequest {
       workshopPhone: json['workshopPhone'] as String?,
       workshopAddress: json['workshopAddress'] as String?,
       vehicleDetails: json['vehicleDetails'] as String?,
+      userId: json['userId'] as String?,
     );
   }
 }

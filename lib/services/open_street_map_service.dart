@@ -19,7 +19,12 @@ class OpenStreetMapService {
         _now = now ?? DateTime.now;
 
   static const _nominatimHost = 'nominatim.openstreetmap.org';
-  static const _userAgent = 'MecLoc/1.0';
+  // Contato exigido pela política de uso do OSM. É informado na compilação
+  // (--dart-define) para que nenhum e-mail ou URL fique fixo no código.
+  static const _contactUrl = String.fromEnvironment('OSM_CONTACT_URL');
+  static const _contactEmail = String.fromEnvironment('OSM_CONTACT_EMAIL');
+  static const _userAgent =
+      _contactUrl == '' ? 'MecLoc/1.0' : 'MecLoc/1.0 (+$_contactUrl)';
 
   final http.Client _client;
   final Map<String, LatLng> _geocodedCities = {};
@@ -83,6 +88,7 @@ class OpenStreetMapService {
         'format': 'jsonv2',
         'limit': prox != null ? '5' : '1',
         'countrycodes': 'br',
+        if (_contactEmail != '') 'email': _contactEmail,
       };
 
       // Priorização geográfica local estilo Uber: delimita viewbox ao redor do usuário

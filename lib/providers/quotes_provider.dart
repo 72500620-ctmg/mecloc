@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -8,48 +11,105 @@ import '../models/vehicle.dart';
 import '../models/workshop.dart';
 
 class QuotesProvider extends ChangeNotifier {
-  static const _quotesKey = 'saved_quotes_v1';
+  QuotesProvider({FirebaseAuth? auth, FirebaseFirestore? firestore})
+      : _customAuth = auth,
+        _customFirestore = firestore;
+
+  // Cotações de visitante: ficam somente neste aparelho.
+  static const _guestKey = 'saved_quotes_v1';
+  static String _keyForUser(String uid) => 'saved_quotes_$uid';
+
+  final FirebaseAuth? _customAuth;
+  final FirebaseFirestore? _customFirestore;
+  StreamSubscription<User?>? _authSubscription;
+  String? _userId;
+  int _syncGeneration = 0;
 
   List<QuoteRequest> _quotes = [];
   bool _isLoaded = false;
 
   List<QuoteRequest> get quotes => List.unmodifiable(_quotes);
   bool get isLoaded => _isLoaded;
+  String? get userId => _userId;
+
+  String get _storageKey => _userId == null ? _guestKey : _keyForUser(_userId!);
+
+  /// `null` quando o Firebase não está disponível (testes, falha de init).
+  CollectionReference<Map<String, dynamic>>? get _collection {
+    try {
+      return (_customFirestore ?? FirebaseFirestore.instance)
+          .collection('quotes');
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> initialize() async {
-    final prefs = await SharedPreferences.getInstance();
-    final jsonList = prefs.getStringList(_quotesKey);
-
-    if (jsonList != null && jsonList.isNotEmpty) {
-      _quotes = jsonList
-          .map((item) =>
-              QuoteRequest.fromJson(jsonDecode(item) as Map<String, dynamic>))
-          .toList();
+    try {
+      final auth = _customAuth ?? FirebaseAuth.instance;
+      _authSubscription =
+          auth.authStateChanges().listen((user) => syncUser(user?.uid));
+      await syncUser(auth.currentUser?.uid);
+    } catch (e) {
+      debugPrint('QuotesProvider init fallback: $e');
+      await syncUser(null);
     }
+  }
+
+  /// Troca o conjunto de cotações para o da conta informada. Cada conta só
+  /// enxerga as próprias; ao sair, o cache local da conta é apagado.
+  Future<void> syncUser(String? userId) async {
+    final generation = ++_syncGeneration;
+    final previous = _userId;
+    final prefs = await SharedPreferences.getInstance();
+    if (generation != _syncGeneration) return;
+    if (previous != null && previous != userId) {
+      await prefs.remove(_keyForUser(previous));
+      if (generation != _syncGeneration) return;
+    }
+    _userId = userId;
+    _quotes = [];
+    for (final raw in prefs.getStringList(_storageKey) ?? const <String>[]) {
+      try {
+        _quotes
+            .add(QuoteRequest.fromJson(jsonDecode(raw) as Map<String, dynamic>));
+      } catch (_) {/* Ignora somente o registro inválido. */}
+    }
+    _isLoaded = true;
+    notifyListeners();
+    if (userId == null) return;
 
     try {
-      final snapshot =
-          await FirebaseFirestore.instance.collection('quotes').get();
-      if (snapshot.docs.isNotEmpty) {
-        final cloudQuotes = <QuoteRequest>[];
-        for (final doc in snapshot.docs) {
-          try {
-            final data = doc.data();
-            data['id'] = doc.id;
-            cloudQuotes.add(QuoteRequest.fromJson(data));
-          } catch (_) {}
-        }
-        if (cloudQuotes.isNotEmpty) {
-          _quotes = cloudQuotes;
-          await _save();
-        }
+      final snapshot = await _collection
+          ?.where('userId', isEqualTo: userId)
+          .limit(200)
+          .get()
+          .timeout(const Duration(seconds: 8));
+      if (snapshot == null || generation != _syncGeneration) return;
+      final cloud = <QuoteRequest>[];
+      for (final doc in snapshot.docs) {
+        try {
+          cloud.add(QuoteRequest.fromJson({...doc.data(), 'id': doc.id}));
+        } catch (_) {/* Ignora somente o registro inválido. */}
       }
+      // Cotações ainda não enviadas à nuvem (offline) são preservadas.
+      final cloudIds = {for (final q in cloud) q.id};
+      _quotes = [
+        ..._quotes.where((q) => !cloudIds.contains(q.id)),
+        ...cloud,
+      ]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      await _save();
+      notifyListeners();
     } catch (e) {
       debugPrint('Firestore fetch quotes fallback: $e');
     }
+  }
 
-    _isLoaded = true;
-    notifyListeners();
+  @override
+  void dispose() {
+    _syncGeneration++;
+    _authSubscription?.cancel();
+    super.dispose();
   }
 
   /// Normaliza números de telefone brasileiros para o formato do WhatsApp (E.164 sem +)
@@ -141,20 +201,14 @@ class QuotesProvider extends ChangeNotifier {
       workshopPhone: phone,
       workshopAddress: workshop.address,
       vehicleDetails: vehicle?.displayName,
+      userId: _userId,
     );
 
     _quotes = [newQuote, ..._quotes];
     await _save();
     notifyListeners();
 
-    try {
-      await FirebaseFirestore.instance
-          .collection('quotes')
-          .doc(newQuote.id)
-          .set(newQuote.toJson());
-    } catch (e) {
-      debugPrint('Firestore save quote: $e');
-    }
+    await _pushToCloud(newQuote);
 
     return newQuote;
   }
@@ -206,18 +260,14 @@ class QuotesProvider extends ChangeNotifier {
       workshopPhone: workshopPhone,
       workshopAddress: workshopAddress,
       vehicleDetails: vehicleDetails,
+      userId: _userId,
     );
 
     _quotes = [newQuote, ..._quotes];
     await _save();
     notifyListeners();
 
-    try {
-      await FirebaseFirestore.instance
-          .collection('quotes')
-          .doc(newQuote.id)
-          .set(newQuote.toJson());
-    } catch (_) {}
+    await _pushToCloud(newQuote);
   }
 
   Future<void> updateStatus(String quoteId, String newStatus) async {
@@ -227,12 +277,12 @@ class QuotesProvider extends ChangeNotifier {
       await _save();
       notifyListeners();
 
+      if (_userId == null) return;
       try {
-        await FirebaseFirestore.instance
-            .collection('quotes')
-            .doc(quoteId)
-            .update({'status': newStatus});
-      } catch (_) {}
+        await _collection?.doc(quoteId).update({'status': newStatus});
+      } catch (e) {
+        debugPrint('Firestore update quote: $e');
+      }
     }
   }
 
@@ -241,17 +291,27 @@ class QuotesProvider extends ChangeNotifier {
     await _save();
     notifyListeners();
 
+    if (_userId == null) return;
     try {
-      await FirebaseFirestore.instance
-          .collection('quotes')
-          .doc(quoteId)
-          .delete();
-    } catch (_) {}
+      await _collection?.doc(quoteId).delete();
+    } catch (e) {
+      debugPrint('Firestore delete quote: $e');
+    }
+  }
+
+  /// Visitantes não gravam na nuvem: sem conta não há dono para a cotação.
+  Future<void> _pushToCloud(QuoteRequest quote) async {
+    if (quote.userId == null) return;
+    try {
+      await _collection?.doc(quote.id).set(quote.toJson());
+    } catch (e) {
+      debugPrint('Firestore save quote: $e');
+    }
   }
 
   Future<void> _save() async {
     final prefs = await SharedPreferences.getInstance();
     final jsonList = _quotes.map((q) => jsonEncode(q.toJson())).toList();
-    await prefs.setStringList(_quotesKey, jsonList);
+    await prefs.setStringList(_storageKey, jsonList);
   }
 }

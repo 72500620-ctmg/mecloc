@@ -3,41 +3,174 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Coleção de Oficinas:
-    match /workshops/{workshopId} {
-      // Qualquer visitante ou motorista pode visualizar oficinas no mapa
-      allow read: if true;
-
-      // Apenas usuários autenticados podem cadastrar oficinas vinculando ao seu próprio UID
-      allow create: if request.auth != null 
-                    && request.resource.data.ownerId == request.auth.uid;
-
-      // Apenas o proprietário registrado pode atualizar ou excluir a oficina
-      allow update, delete: if request.auth != null 
-                            && resource.data.ownerId == request.auth.uid;
+    function signedIn() {
+      return request.auth != null;
     }
 
-    // Coleção de Perfis de Usuário:
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // Texto opcional com limite de tamanho (ausente ou nulo é aceito).
+    function optionalText(data, field, max) {
+      return !(field in data)
+             || data[field] == null
+             || (data[field] is string && data[field].size() <= max);
+    }
+
+    function optionalList(data, field, max) {
+      return !(field in data)
+             || data[field] == null
+             || (data[field] is list && data[field].size() <= max);
+    }
+
+    // ------------------------------------------------------------------
+    // Oficinas cadastradas pelos donos
+    // ------------------------------------------------------------------
+    function validWorkshop(data) {
+      return data.name is string
+             && data.name.size() >= 2 && data.name.size() <= 80
+             && data.address is string && data.address.size() <= 200
+             && optionalText(data, 'phone', 30)
+             && optionalText(data, 'whatsappPhone', 30)
+             && optionalText(data, 'category', 60)
+             && optionalText(data, 'categoryType', 30)
+             && optionalText(data, 'openingHours', 120)
+             && optionalText(data, 'priceLevel', 20)
+             && optionalText(data, 'description', 600)
+             // Imagem: link https ou miniatura embutida de até ~200 kB.
+             && optionalText(data, 'imageUrl', 210000)
+             && (!('imageUrl' in data) || data.imageUrl == null
+                 || data.imageUrl.matches('^(https://|data:image/).*'))
+             && optionalList(data, 'imageUrls', 6)
+             && optionalList(data, 'supportedBrands', 40)
+             && optionalList(data, 'specialties', 40)
+             && optionalList(data, 'additionalCategories', 10)
+             // Coordenadas dentro do território brasileiro.
+             && (!('latitude' in data) || data.latitude == null
+                 || (data.latitude is number
+                     && data.latitude >= -34.0 && data.latitude <= 5.5))
+             && (!('longitude' in data) || data.longitude == null
+                 || (data.longitude is number
+                     && data.longitude >= -74.5 && data.longitude <= -28.0));
+    }
+
+    match /workshops/{workshopId} {
+      // O mapa é público: visitantes também veem as oficinas.
+      allow read: if true;
+
+      // Criação: somente em nome do próprio usuário e sem campos de
+      // confiança. Selo de verificação e nota não são declarados pelo dono.
+      allow create: if signedIn()
+                    && request.resource.data.ownerId == request.auth.uid
+                    && !request.resource.data.keys().hasAny(
+                         ['isVerified', 'rating', 'ratingCount', 'reviews'])
+                    && request.resource.data.keys().hasOnly([
+                         'name', 'address', 'latitude', 'longitude', 'phone',
+                         'whatsappPhone', 'category', 'categoryType',
+                         'additionalCategories', 'supportedBrands',
+                         'specialties', 'openingHours', 'priceLevel',
+                         'imageUrl', 'imageUrls', 'isCustomRegistered',
+                         'description', 'ownerId'])
+                    && validWorkshop(request.resource.data);
+
+      // Atualização: somente o dono, sem trocar de dono nem alterar os
+      // campos de confiança (mantidos apenas por processo administrativo).
+      allow update: if isOwner(resource.data.ownerId)
+                    && !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['ownerId', 'isVerified', 'rating',
+                                  'ratingCount', 'reviews'])
+                    && validWorkshop(request.resource.data);
+
+      allow delete: if isOwner(resource.data.ownerId);
+    }
+
+    // ------------------------------------------------------------------
+    // Avaliações: uma por usuário e por oficina (o id do documento é o uid).
+    // A média é calculada na leitura; o cliente nunca grava o agregado.
+    // ------------------------------------------------------------------
+    match /workshop_reviews/{workshopId}/reviews/{authorId} {
+      allow read: if true;
+
+      allow create, update: if isOwner(authorId)
+                            && request.resource.data.keys().hasOnly([
+                                 'authorName', 'rating', 'comment', 'date',
+                                 'carModel', 'authorId', 'createdAt'])
+                            && request.resource.data.authorId == request.auth.uid
+                            && request.resource.data.rating is number
+                            && request.resource.data.rating >= 1
+                            && request.resource.data.rating <= 5
+                            && request.resource.data.authorName is string
+                            && request.resource.data.authorName.size() <= 60
+                            && request.resource.data.comment is string
+                            && request.resource.data.comment.size() <= 500
+                            && optionalText(request.resource.data, 'date', 20)
+                            && optionalText(request.resource.data, 'carModel', 60)
+                            && request.resource.data.createdAt == request.time;
+
+      allow delete: if isOwner(authorId);
+    }
+
+    // ------------------------------------------------------------------
+    // Perfis: privados. Cada usuário lê e grava somente o próprio.
+    // ------------------------------------------------------------------
     match /users/{userId} {
-      // Qualquer usuário autenticado pode ler dados de perfil
-      allow read: if request.auth != null;
+      allow read: if isOwner(userId);
 
-      // Cada usuário só pode criar ou atualizar seu próprio perfil
-      allow create, update: if request.auth != null && request.auth.uid == userId;
+      // `role` é apenas uma preferência de interface (motorista ou dono de
+      // oficina) e não concede nenhum privilégio nestas regras.
+      allow create, update: if isOwner(userId)
+                            && optionalText(request.resource.data, 'name', 80)
+                            && optionalText(request.resource.data, 'email', 200)
+                            && optionalText(request.resource.data, 'photoUrl', 1000)
+                            && (!('role' in request.resource.data)
+                                || request.resource.data.role in
+                                     ['driver', 'workshop_owner']);
 
-      // Exclusão protegida
       allow delete: if false;
 
-      // Veículos da garagem do usuário (apenas o próprio usuário acessa e modifica seus veículos)
       match /vehicles/{vehicleId} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+        allow read, write: if isOwner(userId);
       }
     }
 
-    // Coleção de Cotações / Orçamentos WhatsApp:
+    // ------------------------------------------------------------------
+    // Cotações: cada usuário acessa somente as próprias.
+    // Documentos antigos sem `userId` deixam de ser acessíveis.
+    // ------------------------------------------------------------------
     match /quotes/{quoteId} {
-      // Leitura e gravação permitidas para usuários autenticados
-      allow read, write: if request.auth != null;
+      allow read, delete: if signedIn()
+                          && resource.data.userId == request.auth.uid;
+
+      allow create: if signedIn()
+                    && request.resource.data.userId == request.auth.uid
+                    && validQuote(request.resource.data);
+
+      allow update: if signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.userId == request.auth.uid
+                    && validQuote(request.resource.data);
+    }
+
+    function validQuote(data) {
+      return data.keys().hasOnly([
+               'id', 'workshopId', 'workshopName', 'serviceName',
+               'estimatedPrice', 'estimatedDeadline', 'vehicleName', 'status',
+               'createdAt', 'notes', 'workshopPhone', 'workshopAddress',
+               'vehicleDetails', 'userId'])
+             && data.workshopId is string && data.workshopId.size() <= 120
+             && data.workshopName is string && data.workshopName.size() <= 120
+             && data.serviceName is string && data.serviceName.size() <= 120
+             && data.status in ['pending', 'sent_whatsapp', 'scheduled',
+                                'completed', 'cancelled']
+             && optionalText(data, 'estimatedPrice', 80)
+             && optionalText(data, 'estimatedDeadline', 80)
+             && optionalText(data, 'vehicleName', 120)
+             && optionalText(data, 'createdAt', 40)
+             && optionalText(data, 'notes', 1000)
+             && optionalText(data, 'workshopPhone', 30)
+             && optionalText(data, 'workshopAddress', 200)
+             && optionalText(data, 'vehicleDetails', 200);
     }
   }
 }

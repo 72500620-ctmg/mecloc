@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 
 import '../models/workshop.dart';
@@ -57,17 +59,64 @@ class _WorkshopRegistrationScreenState
   final _picker = ImagePicker();
   bool _isProcessingImage = false;
 
+  // A imagem fica dentro do cadastro: precisa ser pequena.
+  static const _maxImageBytes = 150 * 1024;
+
+  // Posição do pin: vem do endereço e pode ser ajustada no mini-mapa.
+  final _pinMapController = MapController();
+  LatLng? _pin;
+  bool _pinMapReady = false;
+  bool _isLocating = false;
+  bool _isSaving = false;
+
+  String get _fullAddress {
+    final address = _addressController.text.trim();
+    final city = _cityController.text.trim();
+    return city.isNotEmpty ? '$address, $city' : address;
+  }
+
+  Future<void> _locateByAddress() async {
+    if (_addressController.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Informe o endereço para localizar no mapa.')));
+      return;
+    }
+    setState(() => _isLocating = true);
+    final point =
+        await context.read<WorkshopProvider>().geocodeAddress(_fullAddress);
+    if (!mounted) return;
+    setState(() {
+      _isLocating = false;
+      if (point != null) _pin = point;
+    });
+    if (point == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text(
+              'Endereço não localizado. Toque no mapa para marcar a posição.')));
+    } else if (_pinMapReady) {
+      _pinMapController.move(point, 16);
+    }
+  }
+
   Future<void> _pickImage(ImageSource source) async {
     try {
       final picked = await _picker.pickImage(
         source: source,
-        maxWidth: 800,
-        maxHeight: 600,
-        imageQuality: 75,
+        maxWidth: 640,
+        maxHeight: 480,
+        imageQuality: 60,
       );
       if (picked != null) {
         setState(() => _isProcessingImage = true);
         final bytes = await picked.readAsBytes();
+        if (bytes.length > _maxImageBytes) {
+          if (!mounted) return;
+          setState(() => _isProcessingImage = false);
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+              content: Text(
+                  'A imagem ficou grande demais. Escolha uma foto menor ou mais simples.')));
+          return;
+        }
         final base64String = 'data:image/jpeg;base64,${base64Encode(bytes)}';
         setState(() {
           _imageUrlController.text = base64String;
@@ -112,6 +161,9 @@ class _WorkshopRegistrationScreenState
   void initState() {
     super.initState();
     final edit = widget.workshopToEdit;
+    if (edit?.latitude != null && edit?.longitude != null) {
+      _pin = LatLng(edit!.latitude!, edit.longitude!);
+    }
 
     _nameController = TextEditingController(
       text: edit?.name ?? widget.initialName ?? '',
@@ -188,6 +240,7 @@ class _WorkshopRegistrationScreenState
 
   @override
   void dispose() {
+    _pinMapController.dispose();
     _nameController.dispose();
     _whatsappController.dispose();
     _phoneController.dispose();
@@ -215,7 +268,16 @@ class _WorkshopRegistrationScreenState
       return;
     }
 
-    if (!_formKey.currentState!.validate()) return;
+    if (!_formKey.currentState!.validate() || _isSaving) return;
+    setState(() => _isSaving = true);
+    // Sem pin confirmado, a posição vem do endereço digitado, e não do
+    // ponto em que o mapa estava.
+    if (_pin == null && widget.workshopToEdit?.latitude == null) {
+      final located =
+          await context.read<WorkshopProvider>().geocodeAddress(_fullAddress);
+      if (!mounted) return;
+      _pin = located;
+    }
 
     final name = _nameController.text.trim();
     final whatsapp = _whatsappController.text.trim();
@@ -260,8 +322,14 @@ class _WorkshopRegistrationScreenState
 
     final existing = widget.workshopToEdit;
     final fallbackCenter = context.read<WorkshopProvider>().searchCenter;
-    final lat = existing?.latitude ?? widget.initialLatitude ?? fallbackCenter?.latitude;
-    final lng = existing?.longitude ?? widget.initialLongitude ?? fallbackCenter?.longitude;
+    final lat = _pin?.latitude ??
+        existing?.latitude ??
+        widget.initialLatitude ??
+        fallbackCenter?.latitude;
+    final lng = _pin?.longitude ??
+        existing?.longitude ??
+        widget.initialLongitude ??
+        fallbackCenter?.longitude;
 
     final updatedWorkshop = Workshop(
       id: existing?.id ?? 'custom_${DateTime.now().millisecondsSinceEpoch}',
@@ -277,19 +345,31 @@ class _WorkshopRegistrationScreenState
       specialties: specialtiesList,
       openingHours: _openingHoursController.text.trim(),
       isCustomRegistered: true,
-      isVerified: true,
-      isOpenNow: true,
-      rating: existing?.rating ?? 5.0,
-      ratingCount: existing?.ratingCount ?? 1,
+      // Selo, nota e "aberto agora" não são declarados pelo dono: o selo vem
+      // de verificação administrativa e a nota, das avaliações reais.
+      isVerified: existing?.isVerified ?? false,
+      rating: existing?.rating,
+      ratingCount: existing?.ratingCount,
+      reviews: existing?.reviews ?? const [],
       imageUrl: imageUrl.isNotEmpty ? imageUrl : null,
       description: _descriptionController.text.trim(),
       ownerId: existing?.ownerId ?? auth.user?.uid,
     );
 
     final provider = context.read<WorkshopProvider>();
-    await provider.registerCustomWorkshop(updatedWorkshop);
+    bool synced;
+    try {
+      synced = await provider.registerCustomWorkshop(updatedWorkshop);
+    } on WorkshopSyncException catch (error) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          backgroundColor: AppColors.coralRed, content: Text(error.message)));
+      return;
+    }
 
     if (!mounted) return;
+    setState(() => _isSaving = false);
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -300,9 +380,11 @@ class _WorkshopRegistrationScreenState
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                _isEditing
-                    ? 'Oficina "$name" atualizada com sucesso!'
-                    : 'Oficina "$name" cadastrada com sucesso!',
+                !synced
+                    ? 'Oficina "$name" salva neste aparelho. Ela será enviada quando houver conexão.'
+                    : _isEditing
+                        ? 'Oficina "$name" atualizada com sucesso!'
+                        : 'Oficina "$name" cadastrada com sucesso!',
               ),
             ),
           ],
@@ -470,6 +552,76 @@ class _WorkshopRegistrationScreenState
                       border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
                     ),
                   ),
+                  const SizedBox(height: 16),
+
+                  // Localização no mapa (pin ajustável)
+                  Row(children: [
+                    const Expanded(
+                      child: Text(
+                        'Localização no mapa',
+                        style:
+                            TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: _isLocating ? null : _locateByAddress,
+                      icon: _isLocating
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.travel_explore_rounded, size: 18),
+                      label: const Text('Localizar pelo endereço'),
+                    ),
+                  ]),
+                  const Text(
+                    'Toque no mapa para ajustar o ponto exato da oficina.',
+                    style: TextStyle(fontSize: 12.5, color: AppColors.muted),
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: SizedBox(
+                      height: 190,
+                      child: FlutterMap(
+                        mapController: _pinMapController,
+                        options: MapOptions(
+                          initialCenter: _pin ??
+                              provider.searchCenter ??
+                              const LatLng(-14.235, -51.9253),
+                          initialZoom: _pin != null
+                              ? 16
+                              : (provider.searchCenter != null ? 13 : 3),
+                          interactionOptions: const InteractionOptions(
+                              flags: InteractiveFlag.all &
+                                  ~InteractiveFlag.rotate),
+                          onMapReady: () => _pinMapReady = true,
+                          onTap: (_, point) => setState(() => _pin = point),
+                        ),
+                        children: [
+                          TileLayer(
+                            urlTemplate:
+                                'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                            userAgentPackageName: 'com.example.mecloc',
+                            maxZoom: 19,
+                          ),
+                          if (_pin != null)
+                            MarkerLayer(markers: [
+                              Marker(
+                                point: _pin!,
+                                width: 44,
+                                height: 44,
+                                alignment: Alignment.topCenter,
+                                child: const Icon(Icons.location_on_rounded,
+                                    size: 44, color: AppColors.coralRed),
+                              ),
+                            ]),
+                          const SimpleAttributionWidget(
+                              source: Text('OpenStreetMap')),
+                        ],
+                      ),
+                    ),
+                  ),
                   const SizedBox(height: 20),
 
                   // Personalização visual & Foto da Fachada
@@ -573,6 +725,15 @@ class _WorkshopRegistrationScreenState
                           controller: _imageUrlController,
                           keyboardType: TextInputType.url,
                           onChanged: (_) => setState(() {}),
+                          validator: (val) {
+                            final url = val?.trim() ?? '';
+                            if (url.isEmpty ||
+                                url.startsWith('https://') ||
+                                url.startsWith('data:image/')) {
+                              return null;
+                            }
+                            return 'Use um link seguro (https://)';
+                          },
                           decoration: InputDecoration(
                             labelText: 'URL da Imagem',
                             hintText: 'https://exemplo.com/oficina.jpg',

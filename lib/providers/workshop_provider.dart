@@ -17,6 +17,14 @@ import '../services/open_street_map_service.dart';
 import '../services/search_suggestion_service.dart';
 import '../services/workshop_discovery_service.dart';
 
+/// O servidor recusou uma gravação; a mensagem pode ser exibida à pessoa.
+class WorkshopSyncException implements Exception {
+  const WorkshopSyncException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
 class WorkshopProvider extends ChangeNotifier {
   WorkshopProvider({
     OpenStreetMapService? openStreetMapService,
@@ -236,27 +244,59 @@ class WorkshopProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> _syncCloudWorkshops() async {
+  LatLng? _lastCloudSyncCenter;
+
+  /// Sincroniza os cadastros da nuvem apenas na faixa ao redor de [center]
+  /// (~70 km), em vez de baixar a coleção inteira a cada abertura do app.
+  Future<void> _syncCloudWorkshops([LatLng? center]) async {
+    final around = center ?? _searchCenter ?? _deviceLocation;
+    if (around == null) return;
+    final last = _lastCloudSyncCenter;
+    if (last != null &&
+        const Distance(roundResult: false)
+                .as(LengthUnit.Kilometer, last, around) <
+            25) {
+      return;
+    }
+    _lastCloudSyncCenter = around;
+    const latDelta = 0.65;
+    final lonDelta =
+        latDelta / math.max(0.2, math.cos(around.latitude * math.pi / 180));
+    bool inBand(Workshop w) =>
+        w.latitude != null &&
+        w.longitude != null &&
+        (w.latitude! - around.latitude).abs() <= latDelta &&
+        (w.longitude! - around.longitude).abs() <= lonDelta;
     try {
       final snapshot = await FirebaseFirestore.instance
           .collection('workshops')
+          .where('latitude', isGreaterThanOrEqualTo: around.latitude - latDelta)
+          .where('latitude', isLessThanOrEqualTo: around.latitude + latDelta)
+          .limit(300)
           .get()
           .timeout(const Duration(seconds: 8));
-      if (_disposed || snapshot.docs.isEmpty) return;
-      final cloudList = <Workshop>[];
+      if (_disposed) return;
+      final cloud = <String, Workshop>{};
       for (final doc in snapshot.docs) {
         try {
-          cloudList.add(Workshop.fromJson({...doc.data(), 'id': doc.id}));
+          final w = Workshop.fromJson({...doc.data(), 'id': doc.id});
+          if (inBand(w)) cloud[w.id] = w;
         } catch (_) {/* Ignora somente o cadastro inválido. */}
       }
-      if (cloudList.isEmpty) return;
-      _customWorkshops = cloudList;
+      // Na faixa consultada a nuvem é a fonte de verdade; fora dela, os
+      // cadastros já conhecidos (ex.: os do próprio usuário) são mantidos.
+      _customWorkshops = [
+        ...cloud.values,
+        ..._customWorkshops
+            .where((w) => !cloud.containsKey(w.id) && !inBand(w)),
+      ];
       notifyListeners();
       final preferences = await SharedPreferences.getInstance();
       if (_disposed) return;
       await preferences.setStringList(_customWorkshopsKey,
-          cloudList.map((w) => jsonEncode(w.toJson())).toList());
+          _customWorkshops.map((w) => jsonEncode(w.toJson())).toList());
     } catch (error) {
+      _lastCloudSyncCenter = last;
       debugPrint('Firestore fetch workshops fallback: $error');
     }
   }
@@ -476,6 +516,7 @@ class WorkshopProvider extends ChangeNotifier {
       {int radius = 8000,
       ({double south, double west, double north, double east})? bounds}) {
     _searchCenter = center;
+    unawaited(_syncCloudWorkshops(center));
     _activeRadiusMeters = radius;
     _activeBounds = bounds;
     _openStreetMapService.proximityCenter = center;
@@ -749,31 +790,57 @@ class WorkshopProvider extends ChangeNotifier {
     );
   }
 
-  Future<void> registerCustomWorkshop(Workshop workshop) async {
+  /// Converte um endereço em coordenadas; `null` quando não foi localizado.
+  Future<LatLng?> geocodeAddress(String address) async {
+    try {
+      return await _openStreetMapService.geocodeCity(address);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Salva o cadastro no aparelho e, havendo dono, na nuvem.
+  ///
+  /// Devolve `true` quando a nuvem confirmou a gravação e `false` quando ela
+  /// ficou pendente (sem conexão ou cadastro local sem dono). Se o servidor
+  /// recusar, o cadastro local é desfeito e [WorkshopSyncException] é lançada:
+  /// a tela nunca mostra sucesso para algo que não foi salvo.
+  Future<bool> registerCustomWorkshop(Workshop workshop) async {
+    final previous = List<Workshop>.of(_customWorkshops);
     _customWorkshops.removeWhere((w) => w.id == workshop.id);
     _customWorkshops.insert(0, workshop);
-    final preferences = await SharedPreferences.getInstance();
-    final jsonList =
-        _customWorkshops.map((w) => jsonEncode(w.toJson())).toList();
-    await preferences.setStringList(_customWorkshopsKey, jsonList);
+    await _persistCustomCoordinates();
     if (!_disposed) notifyListeners();
+    if (workshop.ownerId == null) return false;
 
     try {
       await FirebaseFirestore.instance
           .collection('workshops')
           .doc(workshop.id)
-          .set(workshop.toJson());
+          .set(workshop.toFirestore(), SetOptions(merge: true))
+          .timeout(const Duration(seconds: 10));
+      return true;
+    } on TimeoutException {
+      // Sem resposta: o SDK mantém a gravação na fila e envia ao reconectar.
+      return false;
+    } on FirebaseException catch (e) {
+      debugPrint('Firestore register workshop error: $e');
+      if (e.code == 'unavailable' || e.code == 'no-app') return false;
+      _customWorkshops = previous;
+      await _persistCustomCoordinates();
+      if (!_disposed) notifyListeners();
+      throw WorkshopSyncException(e.code == 'permission-denied'
+          ? 'O servidor recusou o cadastro. Confira os dados e se você está conectado à sua conta.'
+          : 'Não foi possível salvar a oficina agora. Tente novamente.');
     } catch (e) {
       debugPrint('Firestore register workshop error: $e');
+      return false;
     }
   }
 
   Future<void> removeCustomWorkshop(String workshopId) async {
     _customWorkshops.removeWhere((w) => w.id == workshopId);
-    final preferences = await SharedPreferences.getInstance();
-    final jsonList =
-        _customWorkshops.map((w) => jsonEncode(w.toJson())).toList();
-    await preferences.setStringList(_customWorkshopsKey, jsonList);
+    await _persistCustomCoordinates();
     if (!_disposed) notifyListeners();
 
     try {
@@ -790,87 +857,113 @@ class WorkshopProvider extends ChangeNotifier {
     return _reviewsByWorkshop[workshopId] ?? const [];
   }
 
+  static CollectionReference<Map<String, dynamic>> _reviewsOf(
+          String workshopId) =>
+      FirebaseFirestore.instance
+          .collection('workshop_reviews')
+          .doc(workshopId)
+          .collection('reviews');
+
+  /// Publica a avaliação. Com autor identificado, ela é gravada na nuvem em
+  /// `workshop_reviews/{oficina}/reviews/{uid}` (uma por pessoa) antes de
+  /// aparecer; se o servidor recusar, [WorkshopSyncException] é lançada.
+  /// A média é sempre calculada a partir das avaliações lidas, nunca gravada
+  /// pelo cliente no cadastro da oficina.
   Future<void> addReview({
     required String workshopId,
     required WorkshopReview review,
   }) async {
-    final list = List<WorkshopReview>.from(_reviewsByWorkshop[workshopId] ?? []);
-    list.insert(0, review);
-    _reviewsByWorkshop[workshopId] = list;
-
-    final totalScore = list.fold<double>(0, (acc, r) => acc + r.rating);
-    final avgRating = double.parse((totalScore / list.length).toStringAsFixed(1));
-    final ratingCount = list.length;
-
-    // Atualiza em _workshops se presente
-    final osmIndex = _workshops.indexWhere((w) => w.id == workshopId);
-    if (osmIndex != -1) {
-      _workshops[osmIndex] = _workshops[osmIndex].copyWith(
-        reviews: list,
-        rating: avgRating,
-        ratingCount: ratingCount,
-      );
+    final authorId = review.authorId;
+    if (authorId != null) {
+      try {
+        await _reviewsOf(workshopId).doc(authorId).set({
+          ...review.toJson(),
+          'createdAt': FieldValue.serverTimestamp(),
+        }).timeout(const Duration(seconds: 10));
+      } on TimeoutException {
+        // Fica na fila do SDK e é enviada ao reconectar.
+      } on FirebaseException catch (e) {
+        debugPrint('Firestore addReview: $e');
+        if (e.code != 'unavailable' && e.code != 'no-app') {
+          throw WorkshopSyncException(e.code == 'permission-denied'
+              ? 'Não foi possível publicar: entre na sua conta e tente novamente.'
+              : 'Não foi possível publicar a avaliação agora. Tente novamente.');
+        }
+      } catch (e) {
+        debugPrint('Firestore addReview: $e');
+      }
     }
+    final list = [
+      review,
+      // Uma avaliação por pessoa: a nova substitui a anterior do mesmo autor.
+      ...(_reviewsByWorkshop[workshopId] ?? const <WorkshopReview>[])
+          .where((r) => authorId == null || r.authorId != authorId),
+    ];
+    await _storeReviews(workshopId, list);
+  }
 
-    // Atualiza em _customWorkshops se presente
+  /// Carrega da nuvem as avaliações mais recentes da oficina.
+  Future<void> loadReviews(String workshopId) async {
+    try {
+      final snapshot = await _reviewsOf(workshopId)
+          .orderBy('createdAt', descending: true)
+          .limit(50)
+          .get()
+          .timeout(const Duration(seconds: 8));
+      if (_disposed) return;
+      final cloud = <WorkshopReview>[];
+      for (final doc in snapshot.docs) {
+        try {
+          cloud.add(WorkshopReview.fromJson(
+              {...doc.data(), 'authorId': doc.id}));
+        } catch (_) {/* Ignora somente a avaliação inválida. */}
+      }
+      final cloudAuthors = {for (final r in cloud) r.authorId};
+      await _storeReviews(workshopId, [
+        // Avaliações locais sem autor (legado) ou ainda na fila de envio.
+        ...(_reviewsByWorkshop[workshopId] ?? const <WorkshopReview>[])
+            .where((r) => !cloudAuthors.contains(r.authorId)),
+        ...cloud,
+      ]);
+    } catch (e) {
+      debugPrint('Firestore loadReviews: $e');
+    }
+  }
+
+  Future<void> _storeReviews(
+      String workshopId, List<WorkshopReview> list) async {
+    _reviewsByWorkshop[workshopId] = list;
+    final ratingCount = list.length;
+    final avgRating = list.isEmpty
+        ? null
+        : double.parse((list.fold<double>(0, (acc, r) => acc + r.rating) /
+                list.length)
+            .toStringAsFixed(1));
+    Workshop rated(Workshop w) => w.copyWith(
+        reviews: list, rating: avgRating, ratingCount: ratingCount);
+
+    final osmIndex = _workshops.indexWhere((w) => w.id == workshopId);
+    if (osmIndex != -1) _workshops[osmIndex] = rated(_workshops[osmIndex]);
     final customIndex = _customWorkshops.indexWhere((w) => w.id == workshopId);
     if (customIndex != -1) {
-      _customWorkshops[customIndex] = _customWorkshops[customIndex].copyWith(
-        reviews: list,
-        rating: avgRating,
-        ratingCount: ratingCount,
-      );
-      final preferences = await SharedPreferences.getInstance();
-      final jsonList =
-          _customWorkshops.map((w) => jsonEncode(w.toJson())).toList();
-      await preferences.setStringList(_customWorkshopsKey, jsonList);
+      _customWorkshops[customIndex] = rated(_customWorkshops[customIndex]);
+      await _persistCustomCoordinates();
     }
-
-    // Atualiza em _savedWorkshops
     if (_savedWorkshops.containsKey(workshopId)) {
-      _savedWorkshops[workshopId] = _savedWorkshops[workshopId]!.copyWith(
-        reviews: list,
-        rating: avgRating,
-        ratingCount: ratingCount,
-      );
+      _savedWorkshops[workshopId] = rated(_savedWorkshops[workshopId]!);
     }
-
     if (_selectedWorkshop?.id == workshopId) {
-      _selectedWorkshop = _selectedWorkshop!.copyWith(
-        reviews: list,
-        rating: avgRating,
-        ratingCount: ratingCount,
-      );
+      _selectedWorkshop = rated(_selectedWorkshop!);
     }
 
-    // Salva no SharedPreferences
     final preferences = await SharedPreferences.getInstance();
-    final serialized = <String, dynamic>{};
-    _reviewsByWorkshop.forEach((key, revs) {
-      serialized[key] = revs.map((r) => r.toJson()).toList();
-    });
-    await preferences.setString(_reviewsKey, jsonEncode(serialized));
-
+    await preferences.setString(
+        _reviewsKey,
+        jsonEncode({
+          for (final entry in _reviewsByWorkshop.entries)
+            entry.key: entry.value.map((r) => r.toJson()).toList()
+        }));
     if (!_disposed) notifyListeners();
-
-    // Sincroniza em background com Cloud Firestore
-    try {
-      await FirebaseFirestore.instance
-          .collection('workshop_reviews')
-          .doc(workshopId)
-          .collection('reviews')
-          .add(review.toJson());
-
-      await FirebaseFirestore.instance
-          .collection('workshops')
-          .doc(workshopId)
-          .set({
-        'rating': avgRating,
-        'ratingCount': ratingCount,
-      }, SetOptions(merge: true));
-    } catch (e) {
-      debugPrint('Firestore addReview sync: $e');
-    }
   }
 
   /// Lista exibida no mapa e no painel. O resultado fica em cache até a

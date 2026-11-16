@@ -486,6 +486,18 @@ class Workshop {
         'ownerId': ownerId,
       };
 
+  /// Campos que o dono pode gravar no Firestore. Selo de verificação, nota,
+  /// avaliações e dados calculados ficam de fora: não são do cliente.
+  Map<String, dynamic> toFirestore() => toJson()
+    ..remove('id')
+    ..remove('rating')
+    ..remove('ratingCount')
+    ..remove('reviews')
+    ..remove('distanceKm')
+    ..remove('isOpenNow')
+    ..remove('isVerified')
+    ..remove('openStreetMapUrl');
+
   factory Workshop.fromJson(Map<String, dynamic> json) {
     WorkshopCategory catType;
     try {
@@ -502,10 +514,9 @@ class Workshop {
       address: json['address'] as String? ?? 'Endereço não informado',
       latitude: _number(json['latitude']),
       longitude: _number(json['longitude']),
-      rating: _number(json['rating']) ??
-          (json['isCustomRegistered'] == false ? null : 5.0),
-      ratingCount: json['ratingCount'] as int? ??
-          (json['isCustomRegistered'] == false ? null : 1),
+      // Sem avaliações reais não há nota: nada de 5.0 presumido.
+      rating: _number(json['rating']),
+      ratingCount: (json['ratingCount'] as num?)?.toInt(),
       phone: json['phone'] as String?,
       openStreetMapUrl: json['openStreetMapUrl'] as String?,
       category: json['category'] as String? ?? 'Oficina mecânica',
@@ -522,10 +533,11 @@ class Workshop {
               const ['Todas as marcas'],
       specialties:
           (json['specialties'] as List<dynamic>?)?.cast<String>() ?? const [],
-      isOpenNow: json['isOpenNow'] as bool? ?? true,
+      isOpenNow: json['isOpenNow'] as bool? ?? false,
       openingHours:
           json['openingHours'] as String? ?? 'Segunda a Sexta, 08:00 - 18:00',
-      isVerified: json['isVerified'] as bool? ?? true,
+      // O selo só vale quando gravado pelo processo administrativo.
+      isVerified: json['isVerified'] as bool? ?? false,
       priceLevel: json['priceLevel'] as String? ?? 'R\$ \$\$',
       distanceKm: _number(json['distanceKm']),
       imageUrl: json['imageUrl'] as String?,

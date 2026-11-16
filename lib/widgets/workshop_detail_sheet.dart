@@ -8,7 +8,9 @@ import '../providers/auth_provider.dart';
 import '../providers/vehicle_provider.dart';
 import '../providers/workshop_provider.dart';
 import '../screens/workshop_registration_screen.dart';
+import '../screens/auth/login_screen.dart';
 import '../theme/app_theme.dart';
+import '../utils/opening_hours.dart';
 import 'whatsapp_quote_modal.dart';
 import 'workshop_image_helper.dart';
 
@@ -38,6 +40,17 @@ class _WorkshopDetailSheetState extends State<WorkshopDetailSheet> {
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _reviewsSectionKey = GlobalKey();
   int _currentPhotoIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    // As avaliações vêm da nuvem; a nota exibida é a média das lidas.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        context.read<WorkshopProvider>().loadReviews(widget.workshop.id);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -254,12 +267,30 @@ class _WorkshopDetailSheetState extends State<WorkshopDetailSheet> {
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                         ),
                         onPressed: () async {
+                          // Avaliar exige conta: cada pessoa publica uma
+                          // avaliação por oficina, vinculada ao seu usuário.
+                          final uid = auth.user?.uid;
+                          if (uid == null) {
+                            Navigator.pop(sheetCtx);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: const Text(
+                                    'Entre na sua conta para publicar uma avaliação.'),
+                                action: SnackBarAction(
+                                  label: 'Entrar',
+                                  onPressed: () => Navigator.of(context).push(
+                                    MaterialPageRoute<void>(
+                                        builder: (_) => const LoginScreen()),
+                                  ),
+                                ),
+                              ),
+                            );
+                            return;
+                          }
                           final author = nameController.text.trim().isNotEmpty
                               ? nameController.text.trim()
                               : 'Motorista MecLoc';
-                          final comment = commentController.text.trim().isNotEmpty
-                              ? commentController.text.trim()
-                              : 'Excelente serviço e pontualidade!';
+                          final comment = commentController.text.trim();
 
                           final now = DateTime.now();
                           final dateStr =
@@ -268,23 +299,33 @@ class _WorkshopDetailSheetState extends State<WorkshopDetailSheet> {
                           final review = WorkshopReview(
                             authorName: author,
                             rating: rating,
-                            comment: comment,
+                            comment: comment.length > 500
+                                ? comment.substring(0, 500)
+                                : comment,
                             date: dateStr,
                             carModel: carModel.trim().isNotEmpty ? carModel.trim() : null,
-                            authorId: auth.user?.uid,
+                            authorId: uid,
                           );
 
-                          await sheetCtx.read<WorkshopProvider>().addReview(
-                                workshopId: w.id,
-                                review: review,
-                              );
+                          String? failure;
+                          try {
+                            await sheetCtx.read<WorkshopProvider>().addReview(
+                                  workshopId: w.id,
+                                  review: review,
+                                );
+                          } on WorkshopSyncException catch (error) {
+                            failure = error.message;
+                          }
 
                           if (sheetCtx.mounted) {
                             Navigator.pop(sheetCtx);
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Avaliação publicada com sucesso! Obrigado pelo feedback.'),
-                                backgroundColor: AppColors.forest,
+                              SnackBar(
+                                content: Text(failure ??
+                                    'Avaliação publicada com sucesso! Obrigado pelo feedback.'),
+                                backgroundColor: failure == null
+                                    ? AppColors.forest
+                                    : AppColors.coralRed,
                               ),
                             );
                           }
@@ -900,24 +941,29 @@ class _WorkshopDetailSheetState extends State<WorkshopDetailSheet> {
                                                   'Horário de Atendimento',
                                                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.muted),
                                                 ),
-                                                const SizedBox(width: 8),
-                                                Container(
-                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                  decoration: BoxDecoration(
-                                                    color: w.isOpenNow
-                                                        ? Colors.green.withValues(alpha: 0.15)
-                                                        : Colors.red.withValues(alpha: 0.15),
-                                                    borderRadius: BorderRadius.circular(6),
-                                                  ),
-                                                  child: Text(
-                                                    w.isOpenNow ? 'Aberto agora' : 'Fechado',
-                                                    style: TextStyle(
-                                                      fontSize: 10.5,
-                                                      fontWeight: FontWeight.w800,
-                                                      color: w.isOpenNow ? Colors.green.shade700 : Colors.red.shade700,
+                                                // O selo só aparece quando o horário é
+                                                // conhecido; sem dados, nada é afirmado.
+                                                if (isOpenAt(w.openingHours, DateTime.now())
+                                                    case final open?) ...[
+                                                  const SizedBox(width: 8),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: open
+                                                          ? Colors.green.withValues(alpha: 0.15)
+                                                          : Colors.red.withValues(alpha: 0.15),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: Text(
+                                                      open ? 'Aberto agora' : 'Fechado agora',
+                                                      style: TextStyle(
+                                                        fontSize: 10.5,
+                                                        fontWeight: FontWeight.w800,
+                                                        color: open ? Colors.green.shade700 : Colors.red.shade700,
+                                                      ),
                                                     ),
                                                   ),
-                                                ),
+                                                ],
                                               ],
                                             ),
                                             const SizedBox(height: 3),
